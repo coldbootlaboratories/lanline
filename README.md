@@ -1,8 +1,8 @@
 # LANline
 
-**LANline** is a fast, private, native Android chat client built exclusively for your own self-hosted AI servers — like **LM Studio** and **Hermes Agent** — over home Wi-Fi or remotely via an embedded **Tailscale (`tsnet`)** client that **doesn't take up Android's VPN slot**.
+**LANline** is a fast, private, native Android chat client built exclusively for your own self-hosted AI servers like **LM Studio** and **Hermes Agent** over home Wi-Fi or remotely via an embedded **Tailscale (`tsnet`)** client that **doesn't take up Android's VPN slot**.
 
-Zero ads. Zero analytics. Zero cloud logins. Zero bundled on-device LLM bloat. Just a clean, native Jetpack Compose interface talking directly to your own hardware.
+Zero ads. Zero analytics. Zero cloud logins. Zero bundled on-device LLM bloat. I just vibe coded something I couldn't find.
 
 ---
 
@@ -18,7 +18,7 @@ Zero ads. Zero analytics. Zero cloud logins. Zero bundled on-device LLM bloat. J
 - **Multi-Node OpenAI-Compatible Support:** Save as many self-hosted endpoints as you like (LM Studio `:1234/v1`, Hermes Agent `:8642/v1`, llama.cpp server, vLLM, Ollama `/v1`, etc.) with optional per-server Bearer API keys encrypted via Android Keystore (AES-256-GCM).
 - **Direct Wi-Fi + Built-In Tailscale (`tsnet`) Auto-Switching:**
   - Uses direct LAN speed when you're on home Wi-Fi.
-  - Seamlessly switches to an embedded Go `tsnet` WireGuard tunnel when you leave the house — leaving Android's system VPN slot completely free for another VPN.
+  - Seamlessly switches to an embedded Go `tsnet` WireGuard tunnel when you leave the house, leaving Android's system VPN slot completely free for another VPN.
   - Includes a built-in Tailscale peer picker to discover machines on your tailnet.
 - **Live Server Health Checks:** Foreground-only reachability pings with fresh non-keep-alive connections, transient glitch confirmation, and automatic Tailscale Doze recovery so your server dots accurately show Online / Checking / Offline without battery drain.
 - **Project Folders & Pinning:** Organize chats into color-coded collapsible folders in the sidebar, pin important chats or folders to the top, and search across all conversations with fast local SQLite search.
@@ -31,25 +31,20 @@ Zero ads. Zero analytics. Zero cloud logins. Zero bundled on-device LLM bloat. J
   - Reusable **Prompt Shortcuts**
   - **Background Replies & "Reply Ready" Notifications** so long responses keep streaming when you switch apps
   - Markdown chat export & portable offline `.zip` Backup / Restore (API keys and Tailscale auth are never included in backups)
-- **Retro Easter Egg:** Tap the retro LANline badge on the welcome screen or drawer — there's a hidden 1998 surprise waiting if you're persistent.
+- **Only one Easter Egg** Didn't want to bloat the thing too much.
 
 ---
 
-## Support LANline & Custom Themes (The Honor System)
+## Support LANline & Custom Themes 
 
-All core LANline features — including embedded Tailscale, folders, pinning, live health checks, multimodal attachments, PDFs, voice, background replies, backups, shortcuts, branching, and the hidden retro Easter Egg — are **100% free and open source**.
+All core LANline features  including embedded Tailscale, folders, pinning, live health checks, multimodal attachments, PDFs, voice, background replies, backups, shortcuts, branching, and the hidden retro Easter Egg — are **100% free and open source**.
 
-To help support ongoing development without ads, subscriptions, or crippling the app, the **Google Play** version offers an optional one-time **$2.99 Supporter Theme Pack** unlocking:
+To help support ongoing development without ads, subscriptions, or making the app annoying, the **Google Play** version offers an optional in-app purchace that unlocks themes.
 - **Castle Keep** (built-in stone, crimson & parchment theme)
 - **Theme Studio** (create, edit, and share `.json` theme packs)
 - **AI Theme Generator** (one-tap prompt to let your own LLM design a custom theme JSON)
 
-### Want to skip the $2.99 and compile Custom Themes yourself?
-Totally fair — LANline runs on the honor system! Clone this repo and pass `-PunlockThemes=true` when building the `oss` flavor:
-
-```bash
-./gradlew assembleOssRelease -PunlockThemes=true
-```
+If you don't want to pay for themes, it's just a flag, so clone this repo and pass `-PunlockThemes=true` when building the `oss` flavor.
 
 No Google Play Billing SDK is ever included in the `oss` flavor.
 
