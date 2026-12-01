@@ -31,7 +31,7 @@ Zero ads. Zero analytics. Zero cloud logins. Zero bundled on-device LLM bloat. I
   - Reusable **Prompt Shortcuts**
   - **Background Replies & "Reply Ready" Notifications** so long responses keep streaming when you switch apps
   - Markdown chat export & portable offline `.zip` Backup / Restore (API keys and Tailscale auth are never included in backups)
-- **Only one Easter Egg** Didn't want to bloat the thing too much.
+- **Only one Easter Egg:** Didn't want to bloat it too much.
 
 ---
 
