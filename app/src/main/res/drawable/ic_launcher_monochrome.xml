@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="57"
+    android:viewportHeight="57">
+    <!-- Android 13+ monochrome themed icon silhouette (CRT PC + 90s phone + cable) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M17,23H28V26H17Z M18,16H19V15H27V22H18Z M18,30H19V28H20V30H28V31H27V41H18Z M27,25V24H24V25Z M31,25V19H33V18H38V19H39V20H42V36H37V38H31V32H33V31H38V32H39V33H40V23H37V25Z M20,32V36H25V32Z M20,17V21H26V17Z M20,37V38H21V37Z M20,39V40H21V39Z M21,33H22V35H21Z M21,18H22V20H21Z M22,37V38H23V37Z M22,39V40H23V39Z M24,37V38H25V37Z M24,39V40H25V39Z" />
+</vector>

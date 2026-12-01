@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="57"
+    android:viewportHeight="57">
+    <!-- Strictly-interior anti-aliasing seam seal (never touches outer edge) -->
+    <path
+        android:fillColor="#808080"
+        android:pathData="M19.5,15.5 h7 v1 h-7 z M18.5,16.5 h9 v1 h-9 z M18.5,17.5 h9 v1 h-9 z M18.5,18.5 h9 v1 h-9 z M33.5,18.5 h4 v1 h-4 z M18.5,19.5 h9 v1 h-9 z M31.5,19.5 h7 v1 h-7 z M18.5,20.5 h9 v1 h-9 z M31.5,20.5 h10 v1 h-10 z M19.5,21.5 h8 v1 h-8 z M31.5,21.5 h11 v1 h-11 z M19.5,22.5 h8 v1 h-8 z M31.5,22.5 h7 v1 h-7 z M40.5,22.5 h2 v1 h-2 z M17.5,23.5 h11 v1 h-11 z M31.5,23.5 h6 v1 h-6 z M40.5,23.5 h2 v1 h-2 z M17.5,24.5 h11 v1 h-11 z M32.5,24.5 h4 v1 h-4 z M40.5,24.5 h2 v1 h-2 z M18.5,25.5 h10 v1 h-10 z M40.5,25.5 h2 v1 h-2 z M40.5,26.5 h2 v1 h-2 z M40.5,27.5 h2 v1 h-2 z M19.5,28.5 h1 v1 h-1 z M40.5,28.5 h2 v1 h-2 z M19.5,29.5 h1 v1 h-1 z M40.5,29.5 h2 v1 h-2 z M18.5,30.5 h9 v1 h-9 z M40.5,30.5 h2 v1 h-2 z M18.5,31.5 h9 v1 h-9 z M33.5,31.5 h4 v1 h-4 z M40.5,31.5 h2 v1 h-2 z M18.5,32.5 h9 v1 h-9 z M31.5,32.5 h7 v1 h-7 z M40.5,32.5 h2 v1 h-2 z M18.5,33.5 h9 v1 h-9 z M31.5,33.5 h11 v1 h-11 z M18.5,34.5 h9 v1 h-9 z M31.5,34.5 h11 v1 h-11 z M18.5,35.5 h9 v1 h-9 z M31.5,35.5 h10 v1 h-10 z M18.5,36.5 h9 v1 h-9 z M31.5,36.5 h6 v1 h-6 z M18.5,37.5 h9 v1 h-9 z M32.5,37.5 h4 v1 h-4 z M18.5,38.5 h9 v1 h-9 z M18.5,39.5 h9 v1 h-9 z M19.5,40.5 h8 v1 h-8 z" />
+    <!-- Win98 black outlines and drop shadows -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M18,26H28V23H29V27H18Z M27,16H28V23H19V22H27Z M27,25H24V24H27Z M27,31H28V42H19V41H27Z M32,25H37V26H32Z M32,38H37V39H32Z M37,25V23H39V24H38V25Z M37,36H42V37H38V38H37Z M42,21H43V36H42Z M20,28H21V30H20Z M20,32H25V33H21V36H20Z M20,17H26V18H21V21H20Z M20,37H21V38H20Z M20,39H21V40H20Z M22,37H23V38H22Z M22,39H23V40H22Z M24,37H25V38H24Z M24,39H25V40H24Z" />
+    <!-- Win98 dark gray bevels and cable shading -->
+    <path
+        android:fillColor="#808080"
+        android:fillType="evenOdd"
+        android:pathData="M17,23H18V25H23V24H24V25H27V23H28V26H17Z M18,16H19V22H18Z M18,30H19V28H20V31H19V40H26V30H28V31H27V41H18Z M27,15V22H20V21H26V16H19V15Z M33,25V24H35V20H36V24H37V25Z M33,31H38V32H33Z M33,37H35V33H36V37H37V38H33Z M33,18H38V19H33Z M38,32H39V33H40V23H38V22H41V34H38Z M38,35H42V36H38Z M38,19H39V20H42V21H38Z M21,31H24V32H21Z M24,36H25V37H24Z" />
+    <!-- Win98 classic silver hardware body -->
+    <path
+        android:fillColor="#C0C0C0"
+        android:fillType="evenOdd"
+        android:pathData="M33,33H35V37H33Z M33,20H35V24H33Z M36,33H38V34H41V22H38V23H37V24H36V20H38V21H42V35H38V36H37V37H36Z M19,25V24H20V25Z M19,17H20V22H19Z M20,16H26V17H20Z M20,31H21V32H20Z M20,38H21V36H24V38H25V32H24V31H26V40H25V39H24V40H23V39H22V40H21V39H20Z M22,25V24H23V25Z M22,37V38H23V37Z" />
+    <!-- Win98 white top-left highlights -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M18,25V23H27V24H19V25Z M33,32H38V33H33Z M33,19H38V20H33Z M19,16H20V17H19Z M19,31H20V40H19Z M20,30H26V31H20Z" />
+    <!-- Deep recessed Win98 teal CRT and LCD glass -->
+    <path
+        android:fillColor="#006060"
+        android:fillType="evenOdd"
+        android:pathData="M21,35H22V33H25V36H21Z M21,20H22V18H26V21H21Z" />
+    <!-- Win98 cyan glass reflection glint -->
+    <path
+        android:fillColor="#00FFFF"
+        android:fillType="evenOdd"
+        android:pathData="M21,33H22V35H21Z M21,18H22V20H21Z" />
+    <!-- Win98 lime green LED and call button -->
+    <path
+        android:fillColor="#00FF00"
+        android:fillType="evenOdd"
+        android:pathData="M20,25V24H22V25Z M20,36H21V37H20Z" />
+    <!-- Win98 olive-gold connector pin block -->
+    <path
+        android:fillColor="#808000"
+        android:fillType="evenOdd"
+        android:pathData="M31,25V19H33V20H32V21H33V22H32V23H33V24H32V25Z M31,32H33V33H32V34H33V35H32V36H33V37H32V38H31Z" />
+    <!-- Win98 bright gold connector pins -->
+    <path
+        android:fillColor="#FFFF00"
+        android:fillType="evenOdd"
+        android:pathData="M32,25V24H33V25Z M32,33H33V34H32Z M32,35H33V36H32Z M32,37H33V38H32Z M32,20H33V21H32Z M32,22H33V23H32Z" />
+</vector>
