@@ -142,7 +142,7 @@ class SseChunkParserTest {
     }
 
     @Test
-    fun `handles non-streaming application json fallback with reasoning and content`() = runTest {
+    fun `handles non-streaming application json fallback with reasoning, content, and finish metadata`() = runTest {
         val jsonBody = """{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"Quick check","content":"Hi from JSON!"},"finish_reason":"stop"}]}"""
         val events = mutableListOf<StreamEvent>()
         OpenAiApiClient.emitJsonCompletion(jsonBody) { events.add(it) }
@@ -151,9 +151,49 @@ class SseChunkParserTest {
             listOf(
                 StreamEvent.ReasoningToken("Quick check"),
                 StreamEvent.Token("Hi from JSON!"),
+                StreamEvent.Metadata(finishReason = "stop"),
                 StreamEvent.Done,
             ),
             events,
+        )
+    }
+
+    @Test
+    fun `parses finish_reason length, usage-only final chunk, and llama cpp timings`() {
+        val truncatedChunk = """{"choices":[{"index":0,"delta":{"content":"tail"},"finish_reason":"length"}]}"""
+        assertEquals(
+            listOf(
+                StreamEvent.Token("tail"),
+                StreamEvent.Metadata(finishReason = "length"),
+            ),
+            SseChunkParser.parseEvents(null, truncatedChunk),
+        )
+
+        val finalUsageChunk = """{"choices":[],"usage":{"prompt_tokens":1240,"completion_tokens":512,"total_tokens":1752}}"""
+        assertEquals(
+            listOf(
+                StreamEvent.Metadata(
+                    finishReason = null,
+                    promptTokens = 1240,
+                    completionTokens = 512,
+                    totalTokens = 1752,
+                ),
+            ),
+            SseChunkParser.parseEvents(null, finalUsageChunk),
+        )
+
+        val llamaTimingsChunk = """{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":300,"predicted_n":128,"predicted_per_second":42.5}}"""
+        assertEquals(
+            listOf(
+                StreamEvent.Metadata(
+                    finishReason = "stop",
+                    promptTokens = 300,
+                    completionTokens = 128,
+                    totalTokens = 428,
+                    tokensPerSecond = 42.5,
+                ),
+            ),
+            SseChunkParser.parseEvents(null, llamaTimingsChunk),
         )
     }
 

@@ -5,6 +5,7 @@ import com.lanline.app.domain.model.ServerNode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 /**
  * Resolved network target returned by a [TransportClient] for a given [ServerNode].
@@ -39,6 +40,13 @@ interface TransportClient {
      * Resolves the concrete base URL and optional transport-level headers for [node].
      */
     suspend fun resolveEndpoint(node: ServerNode): ResolvedEndpoint
+
+    /**
+     * Resolves an arbitrary HTTP/HTTPS URL (such as an optional Remote Wake Webhook) through
+     * the appropriate transport without appending `/v1` to the path.
+     */
+    suspend fun resolveRawHttpUrl(rawUrl: String): ResolvedEndpoint =
+        ResolvedEndpoint(baseUrl = rawUrl.trim(), activeRoute = ActiveRoute.DIRECT_WIFI)
 
     /**
      * Optional failover hook invoked when a pre-response connection attempt fails on [failedEndpoint]
@@ -86,8 +94,22 @@ interface TransportClient {
 
     /**
      * Returns an [OkHttpClient] tuned for long-lived SSE streaming calls (`POST /chat/completions`),
-     * with a short connect timeout so offline hosts fail fast and no read timeout so slow reasoning
-     * models or Hermes agent tool calls never time out prematurely.
+     * with a short connect timeout so offline hosts fail fast and no read timeout by default.
      */
     fun streamingHttpClient(): OkHttpClient
+
+    /**
+     * Returns an [OkHttpClient] for SSE streaming with an optional per-read silence timeout in
+     * seconds (`<= 0` disables the read timeout). The derived client shares the parent's
+     * connection pool and dispatcher while leaving `callTimeout` unlimited so long active replies
+     * never get cut off.
+     */
+    fun streamingHttpClient(readTimeoutSeconds: Int): OkHttpClient =
+        if (readTimeoutSeconds <= 0) {
+            streamingHttpClient()
+        } else {
+            streamingHttpClient().newBuilder()
+                .readTimeout(readTimeoutSeconds.toLong(), TimeUnit.SECONDS)
+                .build()
+        }
 }

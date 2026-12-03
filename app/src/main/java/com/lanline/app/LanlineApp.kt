@@ -11,6 +11,7 @@ import com.lanline.app.data.network.AndroidLanReachabilityChecker
 import com.lanline.app.data.network.DirectLanTransportClient
 import com.lanline.app.data.network.HybridTransportClient
 import com.lanline.app.data.network.LanReachabilityChecker
+import com.lanline.app.data.network.NodeWakeManager
 import com.lanline.app.data.network.OpenAiApiClient
 import com.lanline.app.data.network.TailscaleManager
 import com.lanline.app.data.network.TailscaleTsnetTransportClient
@@ -27,6 +28,7 @@ import com.lanline.app.service.ReplyNotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -60,6 +62,11 @@ class AppContainer(application: Application) {
         directLanTransport = directLanTransport,
         tailscaleTransport = tailscaleTransport,
         lanReachabilityChecker = lanReachabilityChecker,
+        isTailscaleConnected = { tailscaleManager.isConnectedNow },
+        preferDirectWifiOverTailscale = {
+            runCatching { userPrefsStore.preferences.first().preferDirectWifiOverTailscale }
+                .getOrDefault(false)
+        },
     )
 
     val openAiApiClient: OpenAiApiClient = OpenAiApiClient(transportClient)
@@ -119,6 +126,13 @@ class AppContainer(application: Application) {
         nodeRepository.attachHealthMonitor(monitor)
         chatStreamCoordinator.attachHealthMonitor(monitor)
     }
+
+    val nodeWakeManager: NodeWakeManager = NodeWakeManager(
+        transportClient = transportClient,
+        lanReachabilityChecker = lanReachabilityChecker,
+        nodeRepository = nodeRepository,
+        nodeHealthMonitor = nodeHealthMonitor,
+    )
 
     val localBackupManager: LocalBackupManager = LocalBackupManager(
         context = application,

@@ -10,6 +10,8 @@ import com.lanline.app.data.local.BackupRestoreMode
 import com.lanline.app.data.local.LocalBackupManager
 import com.lanline.app.data.local.UserPreferences
 import com.lanline.app.data.local.UserPrefsStore
+import com.lanline.app.data.network.NodeWakeManager
+import com.lanline.app.data.network.NodeWakeProgress
 import com.lanline.app.data.network.TailscaleManager
 import com.lanline.app.data.repository.ApiKeyUpdate
 import com.lanline.app.data.repository.DualConnectionTestOutcome
@@ -20,10 +22,13 @@ import com.lanline.app.domain.model.GenerationSettings
 import com.lanline.app.domain.model.NodeHealth
 import com.lanline.app.domain.model.RoutingMode
 import com.lanline.app.domain.model.ServerNode
+import com.lanline.app.domain.model.ServerPreset
 import com.lanline.app.domain.model.TailscalePeer
 import com.lanline.app.domain.model.TailscaleState
 import com.lanline.app.domain.util.TailscaleAddressDetector
 import com.lanline.app.domain.util.UrlNormalizer
+import com.lanline.app.domain.util.WakeOnLanPacket
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ConnectionTestResult {
     data class Success(
@@ -56,12 +62,17 @@ data class NodeEditorState(
     val useDefaultTemperature: Boolean = false,
     val defaultTemperatureInput: Double = GenerationSettings.DEFAULT_TEMPERATURE_SLIDER,
     val defaultMaxTokensInput: String = "",
+    val wakeMacAddressInput: String = "",
+    val wakeWebhookUrlInput: String = "",
+    val selectedPresetId: String? = null,
+    val presetHint: String? = null,
     val isTesting: Boolean = false,
     val testResult: ConnectionTestResult? = null,
     val discoveredModels: List<String>? = null,
     val lastTestedAt: Long? = null,
     val isSaving: Boolean = false,
     val showPeerPicker: Boolean = false,
+    val hasUnsavedChanges: Boolean = false,
 ) {
     val isEditing: Boolean get() = editingNodeId != null
 
@@ -77,6 +88,15 @@ data class NodeEditorState(
     val wifiUrlValidationError: String?
         get() = if (localWifiUrlInput.isBlank()) null else UrlNormalizer.validateBaseUrl(localWifiUrlInput)
 
+    val wakeMacValidationError: String?
+        get() = WakeOnLanPacket.validateMacAddress(wakeMacAddressInput)
+
+    val wakeWebhookValidationError: String?
+        get() = WakeOnLanPacket.validateWebhookUrl(wakeWebhookUrlInput)
+
+    val hasAnyWakeConfig: Boolean
+        get() = wakeMacAddressInput.isNotBlank() || wakeWebhookUrlInput.isNotBlank()
+
     val isDualPaired: Boolean
         get() = tailscaleUrlInput.isNotBlank() && localWifiUrlInput.isNotBlank()
 
@@ -88,7 +108,7 @@ data class NodeEditorState(
             isDualPaired -> routingMode != RoutingMode.DIRECT_LAN
             routingMode == RoutingMode.DIRECT_LAN -> false
             routingMode == RoutingMode.TAILSCALE -> true
-            tailscaleUrlInput.isNotBlank() -> TailscaleAddressDetector.isTailscaleAddress(tailscaleUrlInput)
+            tailscaleUrlInput.isNotBlank() -> true
             else -> TailscaleAddressDetector.isTailscaleAddress(localWifiUrlInput)
         }
 
@@ -120,7 +140,9 @@ data class NodeEditorState(
             hasAnyAddress &&
             tailscaleUrlValidationError == null &&
             wifiUrlValidationError == null &&
-            defaultMaxTokensValidationError == null
+            defaultMaxTokensValidationError == null &&
+            wakeMacValidationError == null &&
+            wakeWebhookValidationError == null
 }
 
 data class PendingBackupRestore(
@@ -132,6 +154,7 @@ data class NodesUiState(
     val nodes: List<ServerNode> = emptyList(),
     val activeRouteByNodeId: Map<String, ActiveRoute> = emptyMap(),
     val nodeHealthByNodeId: Map<String, NodeHealth> = emptyMap(),
+    val wakeProgressByNodeId: Map<String, NodeWakeProgress> = emptyMap(),
     val editor: NodeEditorState? = null,
     val testingNodeIds: Set<String> = emptySet(),
     val cardFeedbackByNodeId: Map<String, ConnectionTestResult> = emptyMap(),
@@ -145,12 +168,16 @@ data class NodesUiState(
     val isBackupBusy: Boolean = false,
     val backupBusyLabel: String? = null,
     val pendingRestore: PendingBackupRestore? = null,
+    val streamReadTimeoutSeconds: Int = UserPreferences.DEFAULT_STREAM_READ_TIMEOUT_SECONDS,
+    val preferDirectWifiOverTailscale: Boolean = false,
+    val assistantStartsHandsFreeVoice: Boolean = true,
     val snackbarMessage: String? = null,
 )
 
 class NodesViewModel(
     private val nodeRepository: NodeRepository,
     private val nodeHealthMonitor: NodeHealthMonitor,
+    private val nodeWakeManager: NodeWakeManager,
     private val userPrefsStore: UserPrefsStore,
     private val tailscaleManager: TailscaleManager,
     private val localBackupManager: LocalBackupManager,
@@ -170,6 +197,10 @@ class NodesViewModel(
 
     private var shouldAutoLaunchNextAuthUrl = false
     private var lastLaunchedAuthUrl: String? = null
+    private val editorSessionCounter = AtomicLong(0L)
+    private val editorTestCounter = AtomicLong(0L)
+    private var activeEditorSessionId = 0L
+    private var editorTestJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -228,8 +259,9 @@ class NodesViewModel(
         backupBusyLabel,
         pendingRestore,
         snackbarMessage,
-    ) { busy, busyLabel, restore, snackbar ->
-        BackupUiSnapshot(busy, busyLabel, restore, snackbar)
+        nodeWakeManager.wakeProgressByNodeId,
+    ) { busy, busyLabel, restore, snackbar, wakeProgress ->
+        BackupUiSnapshot(busy, busyLabel, restore, snackbar, wakeProgress)
     }
 
     val uiState: StateFlow<NodesUiState> = combine(
@@ -243,6 +275,7 @@ class NodesViewModel(
             nodes = core.nodes,
             activeRouteByNodeId = activeRoutes,
             nodeHealthByNodeId = nodeHealth,
+            wakeProgressByNodeId = backup.wakeProgressByNodeId,
             editor = core.editor,
             testingNodeIds = core.testingIds,
             cardFeedbackByNodeId = core.feedback,
@@ -256,6 +289,9 @@ class NodesViewModel(
             isBackupBusy = backup.isBusy,
             backupBusyLabel = backup.busyLabel,
             pendingRestore = backup.pendingRestore,
+            streamReadTimeoutSeconds = core.prefs.streamReadTimeoutSeconds,
+            preferDirectWifiOverTailscale = core.prefs.preferDirectWifiOverTailscale,
+            assistantStartsHandsFreeVoice = core.prefs.assistantStartsHandsFreeVoice,
             snackbarMessage = backup.snackbarMessage,
         )
     }.stateIn(
@@ -266,6 +302,37 @@ class NodesViewModel(
 
     fun refreshNodeHealthIfStale() {
         nodeHealthMonitor.pingAllIfStale()
+    }
+
+    fun wakeNode(node: ServerNode) {
+        nodeWakeManager.wakeNode(node)
+    }
+
+    fun cancelWakeNode(nodeId: String) {
+        nodeWakeManager.cancelWake(nodeId)
+    }
+
+    fun dismissWakeStatus(nodeId: String) {
+        nodeWakeManager.dismissWakeStatus(nodeId)
+    }
+
+    fun updateStreamReadTimeoutSeconds(seconds: Int) {
+        viewModelScope.launch {
+            userPrefsStore.setStreamReadTimeoutSeconds(seconds)
+        }
+    }
+
+    fun updatePreferDirectWifiOverTailscale(preferWifi: Boolean) {
+        viewModelScope.launch {
+            userPrefsStore.setPreferDirectWifiOverTailscale(preferWifi)
+            nodeHealthMonitor.pingAllIfStale(maxAgeMs = 0L, offlineMaxAgeMs = 0L)
+        }
+    }
+
+    fun updateAssistantStartsHandsFreeVoice(enabled: Boolean) {
+        viewModelScope.launch {
+            userPrefsStore.setAssistantStartsHandsFreeVoice(enabled)
+        }
     }
 
     fun connectTailscale(hostname: String, authKey: String = "") {
@@ -310,11 +377,21 @@ class NodesViewModel(
         }
     }
 
+    private fun cancelActiveEditorTest() {
+        editorTestCounter.incrementAndGet()
+        editorTestJob?.cancel()
+        editorTestJob = null
+    }
+
     fun openAddNodeDialog() {
+        cancelActiveEditorTest()
+        activeEditorSessionId = editorSessionCounter.incrementAndGet()
         editorState.value = NodeEditorState()
     }
 
     fun openEditNodeDialog(node: ServerNode) {
+        cancelActiveEditorTest()
+        activeEditorSessionId = editorSessionCounter.incrementAndGet()
         editorState.value = NodeEditorState(
             editingNodeId = node.id,
             name = node.name,
@@ -326,68 +403,120 @@ class NodesViewModel(
             useDefaultTemperature = node.defaultTemperature != null,
             defaultTemperatureInput = node.defaultTemperature ?: GenerationSettings.DEFAULT_TEMPERATURE_SLIDER,
             defaultMaxTokensInput = node.defaultMaxTokens?.toString().orEmpty(),
+            wakeMacAddressInput = node.wakeMacAddress.orEmpty(),
+            wakeWebhookUrlInput = node.wakeWebhookUrl.orEmpty(),
             discoveredModels = node.cachedModels.takeIf { it.isNotEmpty() },
             lastTestedAt = node.lastCheckedAt,
         )
     }
 
     fun dismissEditor() {
+        cancelActiveEditorTest()
+        activeEditorSessionId = editorSessionCounter.incrementAndGet()
         editorState.value = null
     }
 
     fun onNameChanged(value: String) {
-        editorState.update { it?.copy(name = value) }
+        editorState.update { it?.copy(name = value, hasUnsavedChanges = true) }
     }
 
     fun onTailscaleUrlChanged(value: String) {
-        editorState.update { it?.copy(tailscaleUrlInput = value, testResult = null) }
+        cancelActiveEditorTest()
+        editorState.update {
+            it?.copy(
+                tailscaleUrlInput = value,
+                isTesting = false,
+                testResult = null,
+                hasUnsavedChanges = true,
+            )
+        }
     }
 
     fun onLocalWifiUrlChanged(value: String) {
-        editorState.update { it?.copy(localWifiUrlInput = value, testResult = null) }
+        cancelActiveEditorTest()
+        editorState.update {
+            it?.copy(
+                localWifiUrlInput = value,
+                isTesting = false,
+                testResult = null,
+                hasUnsavedChanges = true,
+            )
+        }
     }
 
     fun onRoutingModeChanged(mode: RoutingMode) {
-        editorState.update { it?.copy(routingMode = mode, testResult = null) }
+        cancelActiveEditorTest()
+        editorState.update {
+            it?.copy(
+                routingMode = mode,
+                isTesting = false,
+                testResult = null,
+                hasUnsavedChanges = true,
+            )
+        }
     }
 
     fun onApiKeyChanged(value: String) {
+        cancelActiveEditorTest()
         editorState.update {
             it?.copy(
                 apiKeyInput = value,
                 clearExistingApiKey = false,
+                isTesting = false,
                 testResult = null,
+                hasUnsavedChanges = true,
             )
         }
     }
 
     fun onToggleClearExistingApiKey(clear: Boolean) {
+        cancelActiveEditorTest()
         editorState.update {
             it?.copy(
                 clearExistingApiKey = clear,
                 apiKeyInput = if (clear) "" else it.apiKeyInput,
+                isTesting = false,
                 testResult = null,
+                hasUnsavedChanges = true,
             )
         }
     }
 
     fun onDefaultSystemPromptChanged(value: String) {
-        editorState.update { it?.copy(defaultSystemPromptInput = value) }
+        editorState.update { it?.copy(defaultSystemPromptInput = value, hasUnsavedChanges = true) }
     }
 
     fun onToggleDefaultTemperature(enabled: Boolean) {
-        editorState.update { it?.copy(useDefaultTemperature = enabled) }
+        editorState.update { it?.copy(useDefaultTemperature = enabled, hasUnsavedChanges = true) }
     }
 
     fun onDefaultTemperatureChanged(value: Double) {
         editorState.update {
-            it?.copy(defaultTemperatureInput = GenerationSettings.sanitizeTemperature(value))
+            it?.copy(
+                defaultTemperatureInput = GenerationSettings.sanitizeTemperature(value),
+                hasUnsavedChanges = true,
+            )
         }
     }
 
     fun onDefaultMaxTokensChanged(value: String) {
         val digitsOnly = value.filter { it.isDigit() }.take(6)
-        editorState.update { it?.copy(defaultMaxTokensInput = digitsOnly) }
+        editorState.update { it?.copy(defaultMaxTokensInput = digitsOnly, hasUnsavedChanges = true) }
+    }
+
+    fun onWakeMacAddressChanged(value: String) {
+        editorState.update { it?.copy(wakeMacAddressInput = value.take(24), hasUnsavedChanges = true) }
+    }
+
+    fun onWakeWebhookUrlChanged(value: String) {
+        editorState.update { it?.copy(wakeWebhookUrlInput = value, hasUnsavedChanges = true) }
+    }
+
+    fun applyServerPreset(preset: ServerPreset) {
+        cancelActiveEditorTest()
+        editorState.update { current ->
+            current?.let { applyPresetToState(it, preset) }
+        }
     }
 
     fun openPeerPicker() {
@@ -406,13 +535,16 @@ class NodesViewModel(
             "${peer.hostName} $presetSuffix"
         }
         val hostAddress = peer.tailscaleIp.ifBlank { peer.dnsName }
+        cancelActiveEditorTest()
         editorState.update { current ->
             current?.copy(
                 name = current.name.ifBlank { label },
                 tailscaleUrlInput = "$hostAddress:$port",
                 routingMode = RoutingMode.AUTO,
+                isTesting = false,
                 testResult = null,
                 showPeerPicker = false,
+                hasUnsavedChanges = true,
             )
         }
     }
@@ -421,9 +553,12 @@ class NodesViewModel(
         val current = editorState.value ?: return
         if (!current.canTest) return
 
+        val sessionToken = activeEditorSessionId
+        val testToken = editorTestCounter.incrementAndGet()
+        editorTestJob?.cancel()
         editorState.update { it?.copy(isTesting = true, testResult = null) }
 
-        viewModelScope.launch {
+        editorTestJob = viewModelScope.launch {
             val effectiveApiKey: String? = when {
                 current.apiKeyInput.isNotBlank() -> current.apiKeyInput.trim()
                 current.hasExistingApiKey && !current.clearExistingApiKey && current.editingNodeId != null ->
@@ -439,28 +574,41 @@ class NodesViewModel(
                 apiKey = effectiveApiKey,
             )
 
+            // Ignore stale results if the user closed the form, opened another server, or edited URLs.
+            if (activeEditorSessionId != sessionToken || editorTestCounter.get() != testToken) {
+                return@launch
+            }
+
             result.onSuccess { outcome ->
                 val now = System.currentTimeMillis()
                 editorState.update {
-                    it?.copy(
-                        isTesting = false,
-                        testResult = ConnectionTestResult.Success(
-                            models = outcome.models,
-                            activeRoute = outcome.activeRoute,
-                            routeSummary = formatDualOutcomeSummary(outcome),
-                        ),
-                        discoveredModels = outcome.models,
-                        lastTestedAt = now,
-                    )
+                    if (activeEditorSessionId != sessionToken || editorTestCounter.get() != testToken) {
+                        it
+                    } else {
+                        it?.copy(
+                            isTesting = false,
+                            testResult = ConnectionTestResult.Success(
+                                models = outcome.models,
+                                activeRoute = outcome.activeRoute,
+                                routeSummary = formatDualOutcomeSummary(outcome),
+                            ),
+                            discoveredModels = outcome.models,
+                            lastTestedAt = now,
+                        )
+                    }
                 }
             }.onFailure { err ->
                 editorState.update {
-                    it?.copy(
-                        isTesting = false,
-                        testResult = ConnectionTestResult.Failure(
-                            err.message ?: "Could not connect to server.",
-                        ),
-                    )
+                    if (activeEditorSessionId != sessionToken || editorTestCounter.get() != testToken) {
+                        it
+                    } else {
+                        it?.copy(
+                            isTesting = false,
+                            testResult = ConnectionTestResult.Failure(
+                                err.message ?: "Could not connect to server.",
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -489,6 +637,8 @@ class NodesViewModel(
                 defaultSystemPrompt = current.defaultSystemPromptInput.trim().takeIf { it.isNotEmpty() },
                 defaultTemperature = if (current.useDefaultTemperature) current.defaultTemperatureInput else null,
                 defaultMaxTokens = current.defaultMaxTokensInput.trim().toIntOrNull(),
+                wakeMacAddress = current.wakeMacAddressInput.trim().takeIf { it.isNotEmpty() },
+                wakeWebhookUrl = current.wakeWebhookUrlInput.trim().takeIf { it.isNotEmpty() },
                 apiKeyUpdate = apiKeyUpdate,
                 cachedModels = current.discoveredModels,
                 lastCheckedAt = current.lastTestedAt,
@@ -720,12 +870,37 @@ class NodesViewModel(
         val busyLabel: String?,
         val pendingRestore: PendingBackupRestore?,
         val snackbarMessage: String?,
+        val wakeProgressByNodeId: Map<String, NodeWakeProgress>,
     )
 
     companion object {
+        internal fun applyPresetToState(
+            current: NodeEditorState,
+            preset: ServerPreset,
+        ): NodeEditorState {
+            val existingDefaultNames = com.lanline.app.domain.model.ServerPresets.all.map { it.defaultName }.toSet()
+            val nextName = if (current.name.isBlank() || current.name.trim() in existingDefaultNames) {
+                preset.defaultName
+            } else {
+                current.name
+            }
+            return current.copy(
+                name = nextName,
+                tailscaleUrlInput = if (preset.isCloudGateway) "" else preset.suggestedTailscaleUrl.ifBlank { current.tailscaleUrlInput },
+                localWifiUrlInput = preset.suggestedWifiUrl,
+                routingMode = preset.defaultRoutingMode,
+                selectedPresetId = preset.id,
+                presetHint = preset.helperHint,
+                isTesting = false,
+                testResult = null,
+                hasUnsavedChanges = true,
+            )
+        }
+
         fun factory(
             nodeRepository: NodeRepository,
             nodeHealthMonitor: NodeHealthMonitor,
+            nodeWakeManager: NodeWakeManager,
             userPrefsStore: UserPrefsStore,
             tailscaleManager: TailscaleManager,
             localBackupManager: LocalBackupManager,
@@ -735,6 +910,7 @@ class NodesViewModel(
                 NodesViewModel(
                     nodeRepository = nodeRepository,
                     nodeHealthMonitor = nodeHealthMonitor,
+                    nodeWakeManager = nodeWakeManager,
                     userPrefsStore = userPrefsStore,
                     tailscaleManager = tailscaleManager,
                     localBackupManager = localBackupManager,

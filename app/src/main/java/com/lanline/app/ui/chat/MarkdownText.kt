@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,13 +38,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -113,12 +118,19 @@ fun MarkdownText(
                 is MarkdownBlock.BulletList -> {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         block.items.forEach { item ->
+                            val marker = when (item.indentLevel) {
+                                0 -> "\u2022"
+                                1 -> "\u25E6"
+                                else -> "\u25AA"
+                            }
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = (item.indentLevel * 18).dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 Text(
-                                    text = "\u2022",
+                                    text = marker,
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(start = 6.dp, end = 10.dp),
@@ -126,7 +138,7 @@ fun MarkdownText(
                                 SelectionContainer(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = buildInlineAnnotatedString(
-                                            text = item,
+                                            text = item.text,
                                             codeBg = codeBackground,
                                             codeFg = codeTextColor,
                                             linkColor = linkColor,
@@ -144,7 +156,9 @@ fun MarkdownText(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         block.items.forEach { item ->
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = (item.indentLevel * 18).dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 Text(
@@ -170,6 +184,16 @@ fun MarkdownText(
                             }
                         }
                     }
+                }
+
+                is MarkdownBlock.Table -> {
+                    MarkdownTableCard(
+                        table = block,
+                        textColor = textColor,
+                        codeBg = codeBackground,
+                        codeFg = codeTextColor,
+                        linkColor = linkColor,
+                    )
                 }
 
                 is MarkdownBlock.Blockquote -> {
@@ -380,6 +404,147 @@ private fun FencedCodeBlockCard(
 }
 
 @Composable
+private fun MarkdownTableCard(
+    table: MarkdownBlock.Table,
+    textColor: Color,
+    codeBg: Color,
+    codeFg: Color,
+    linkColor: Color,
+) {
+    val themeStyle = LocalLanlineThemeStyle.current
+    val shape = themeStyle.shapeFor(12.dp)
+    val baseColumnWidths = remember(table) {
+        table.headers.indices.map { col ->
+            val headerLen = visibleInlineLength(table.headers[col])
+            val maxRowLen = table.rows.maxOfOrNull { row ->
+                visibleInlineLength(row.getOrNull(col).orEmpty())
+            } ?: 0
+            val maxChars = maxOf(headerLen, maxRowLen)
+            (maxChars * 7.2f + 24f).coerceIn(68f, 210f).dp
+        }
+    }
+    val totalBaseWidth = baseColumnWidths.fold(0.dp) { acc, w -> acc + w }
+
+    val frameModifier = if (themeStyle.isWin98) {
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .win98Bevel(raised = false)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .lanlinePanelChrome(
+                style = themeStyle,
+                fallbackBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                defaultRadius = 12.dp,
+            )
+    }
+
+    BoxWithConstraints(modifier = frameModifier) {
+        val columnWidths = if (totalBaseWidth < maxWidth && baseColumnWidths.isNotEmpty()) {
+            val extraPerCol = (maxWidth - totalBaseWidth) / baseColumnWidths.size
+            baseColumnWidths.map { it + extraPerCol }
+        } else {
+            baseColumnWidths
+        }
+        val totalTableWidth = columnWidths.fold(0.dp) { acc, w -> acc + w }.coerceAtLeast(maxWidth)
+
+        Column(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .width(totalTableWidth),
+        ) {
+            // Header row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                table.headers.forEachIndexed { col, header ->
+                    val align = table.alignments.getOrNull(col).toTextAlign()
+                    SelectionContainer(
+                        modifier = Modifier
+                            .width(columnWidths[col])
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = buildInlineAnnotatedString(
+                                text = header,
+                                codeBg = codeBg,
+                                codeFg = codeFg,
+                                linkColor = linkColor,
+                            ),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = textColor,
+                            textAlign = align,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            table.rows.forEachIndexed { rowIdx, row ->
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+                val rowBg = if (rowIdx % 2 == 1) {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                } else {
+                    Color.Transparent
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(rowBg),
+                ) {
+                    table.headers.indices.forEach { col ->
+                        val cell = row.getOrNull(col).orEmpty()
+                        val align = table.alignments.getOrNull(col).toTextAlign()
+                        SelectionContainer(
+                            modifier = Modifier
+                                .width(columnWidths[col])
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = buildInlineAnnotatedString(
+                                    text = cell,
+                                    codeBg = codeBg,
+                                    codeFg = codeFg,
+                                    linkColor = linkColor,
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = textColor,
+                                textAlign = align,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun visibleInlineLength(text: String): Int =
+    MarkdownParser.parseInline(text).sumOf { span ->
+        when (span) {
+            is InlineSpan.Plain -> span.text.length
+            is InlineSpan.Bold -> span.text.length
+            is InlineSpan.Italic -> span.text.length
+            is InlineSpan.BoldItalic -> span.text.length
+            is InlineSpan.Strikethrough -> span.text.length
+            is InlineSpan.Code -> span.text.length + 2
+            is InlineSpan.Link -> span.label.length
+        }
+    }
+
+private fun TableAlignment?.toTextAlign(): TextAlign = when (this) {
+    TableAlignment.CENTER -> TextAlign.Center
+    TableAlignment.RIGHT -> TextAlign.End
+    TableAlignment.LEFT, null -> TextAlign.Start
+}
+
+@Composable
 private fun headingStyleFor(level: Int): TextStyle = when (level) {
     1 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
     2 -> MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -428,22 +593,35 @@ private fun buildInlineAnnotatedString(
                     append("\u00A0${span.text}\u00A0")
                 }
 
-                is InlineSpan.Link -> withStyle(
-                    SpanStyle(
+                is InlineSpan.Link -> {
+                    val safeUrl = MarkdownParser.sanitizeClickableUrl(span.url)
+                    val linkSpanStyle = SpanStyle(
                         color = linkColor,
                         textDecoration = TextDecoration.Underline,
-                    ),
-                ) {
-                    append(span.label)
+                    )
+                    if (safeUrl != null) {
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = safeUrl,
+                                styles = TextLinkStyles(style = linkSpanStyle),
+                            ),
+                        ) {
+                            append(span.label)
+                        }
+                    } else {
+                        withStyle(linkSpanStyle) {
+                            append(span.label)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-@Preview(showBackground = true)
+@Preview(name = "Markdown Rich Content (Dark)", showBackground = true, widthDp = 390)
 @Composable
-private fun MarkdownTextDarkPreview() {
+fun MarkdownTextDarkPreview() {
     LanlineTheme(darkTheme = true) {
         Surface {
             MarkdownText(
@@ -459,7 +637,15 @@ private fun MarkdownTextDarkPreview() {
                     ```
 
                     - Works over home Wi-Fi with zero cloud accounts.
-                    - Supports optional Bearer API keys for Hermes Agent.
+                      - Supports optional Bearer API keys for Hermes Agent.
+                        - Also works over embedded Tailscale (`tsnet`).
+
+                    | Server | Default Port | Notes |
+                    | :--- | :---: | ---: |
+                    | **LM Studio** | `1234` | Local LAN |
+                    | **Hermes** | `8642` | API key optional |
+
+                    Read the [LANline Guide](https://example.com/lanline) for more details.
                 """.trimIndent(),
                 modifier = Modifier.padding(16.dp),
             )

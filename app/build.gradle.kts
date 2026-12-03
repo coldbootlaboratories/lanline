@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
@@ -17,20 +18,14 @@ val releaseKeystoreProps = Properties().apply {
 val hasCustomReleaseKeystore = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
     .all { !releaseKeystoreProps.getProperty(it).isNullOrBlank() }
 
-// Honor-system DIY flag for open-source builds:
-// Run `./gradlew assembleOssRelease -PunlockThemes=true` to compile Custom Themes from source.
-val diyUnlockThemes = project.findProperty("unlockThemes")
-    ?.toString()
-    ?.equals("true", ignoreCase = true) == true
-
 android {
     namespace = "com.lanline.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.lanline.app"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
 
@@ -42,12 +37,10 @@ android {
         create("oss") {
             dimension = "distribution"
             buildConfigField("boolean", "IS_PLAY_STORE_BUILD", "false")
-            buildConfigField("boolean", "DIY_THEMES_UNLOCKED", "$diyUnlockThemes")
         }
         create("play") {
             dimension = "distribution"
             buildConfigField("boolean", "IS_PLAY_STORE_BUILD", "true")
-            buildConfigField("boolean", "DIY_THEMES_UNLOCKED", "false")
         }
     }
 
@@ -80,10 +73,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -97,6 +86,12 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "org/bouncycastle/pqc/**"
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -143,7 +138,6 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
 
     implementation(libs.okhttp)
-    implementation(libs.okhttp.sse)
 
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
@@ -153,6 +147,7 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.sqlite.jdbc)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

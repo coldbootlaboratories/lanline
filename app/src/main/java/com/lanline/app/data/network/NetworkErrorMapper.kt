@@ -1,5 +1,6 @@
 package com.lanline.app.data.network
 
+import com.lanline.app.data.local.UserPreferences
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -123,6 +124,11 @@ object NetworkErrorMapper {
             }
             else -> "Offline"
         }
+    }
+
+    fun forStreamSilenceTimeout(timeoutSeconds: Int): String {
+        val label = UserPreferences.formatStreamTimeoutLabel(timeoutSeconds)
+        return "The server didn't send anything for $label, so LANline stopped waiting. Tap Retry to try again, or increase Reply Timeout in Server Nodes."
     }
 
     fun fromThrowable(throwable: Throwable): String {

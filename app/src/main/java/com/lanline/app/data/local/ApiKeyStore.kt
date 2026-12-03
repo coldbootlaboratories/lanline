@@ -53,7 +53,13 @@ class ApiKeyStore(context: Context) {
 
     suspend fun getKey(nodeId: String): String? {
         val encoded = dataStore.data.first()[keyFor(nodeId)] ?: return null
-        return runCatching { decrypt(encoded) }.getOrNull()
+        val decrypted = runCatching { decrypt(encoded) }.getOrNull()
+        if (decrypted == null) {
+            // Remove unreadable blobs (for example after a keystore reset) so the UI
+            // does not falsely indicate that a working key is still stored.
+            deleteKey(nodeId)
+        }
+        return decrypted
     }
 
     suspend fun deleteKey(nodeId: String) {

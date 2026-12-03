@@ -16,7 +16,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -25,6 +27,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -39,7 +42,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.lanline.app.data.network.NodeWakeProgress
+import com.lanline.app.data.network.WakePhase
 import com.lanline.app.domain.model.ActiveRoute
+import com.lanline.app.domain.model.ModelLoadState
+import com.lanline.app.domain.model.ModelRuntimeInfo
 import com.lanline.app.domain.model.NodeHealth
 import com.lanline.app.domain.model.NodeReachability
 import com.lanline.app.domain.model.RoutingMode
@@ -57,12 +64,16 @@ fun NodeModelPickerSheet(
     nodes: List<ServerNode>,
     activeRouteByNodeId: Map<String, ActiveRoute> = emptyMap(),
     nodeHealthByNodeId: Map<String, NodeHealth> = emptyMap(),
+    modelRuntimeByNodeId: Map<String, Map<String, ModelRuntimeInfo>> = emptyMap(),
+    wakeProgressByNodeId: Map<String, NodeWakeProgress> = emptyMap(),
     selectedNodeId: String?,
     selectedModelName: String?,
     refreshingNodeIds: Set<String>,
     errorByNodeId: Map<String, String>,
     onSelectModel: (nodeId: String, modelName: String) -> Unit,
     onRefreshNode: (nodeId: String) -> Unit,
+    onWakeNode: (ServerNode) -> Unit = {},
+    onCancelWakeNode: (String) -> Unit = {},
     onManageServers: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -77,6 +88,8 @@ fun NodeModelPickerSheet(
             nodes = nodes,
             activeRouteByNodeId = activeRouteByNodeId,
             nodeHealthByNodeId = nodeHealthByNodeId,
+            modelRuntimeByNodeId = modelRuntimeByNodeId,
+            wakeProgressByNodeId = wakeProgressByNodeId,
             selectedNodeId = selectedNodeId,
             selectedModelName = selectedModelName,
             refreshingNodeIds = refreshingNodeIds,
@@ -86,6 +99,8 @@ fun NodeModelPickerSheet(
                 onDismiss()
             },
             onRefreshNode = onRefreshNode,
+            onWakeNode = onWakeNode,
+            onCancelWakeNode = onCancelWakeNode,
             onManageServers = {
                 onDismiss()
                 onManageServers()
@@ -99,12 +114,16 @@ fun NodeModelPickerContent(
     nodes: List<ServerNode>,
     activeRouteByNodeId: Map<String, ActiveRoute> = emptyMap(),
     nodeHealthByNodeId: Map<String, NodeHealth> = emptyMap(),
+    modelRuntimeByNodeId: Map<String, Map<String, ModelRuntimeInfo>> = emptyMap(),
+    wakeProgressByNodeId: Map<String, NodeWakeProgress> = emptyMap(),
     selectedNodeId: String?,
     selectedModelName: String?,
     refreshingNodeIds: Set<String>,
     errorByNodeId: Map<String, String>,
     onSelectModel: (nodeId: String, modelName: String) -> Unit,
     onRefreshNode: (nodeId: String) -> Unit,
+    onWakeNode: (ServerNode) -> Unit = {},
+    onCancelWakeNode: (String) -> Unit = {},
     onManageServers: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -160,6 +179,7 @@ fun NodeModelPickerContent(
                     val isRefreshing = node.id in refreshingNodeIds
                     val errorMsg = errorByNodeId[node.id]
                     val health = nodeHealthByNodeId[node.id] ?: NodeHealth()
+                    val wakeProgress = wakeProgressByNodeId[node.id]
 
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -171,7 +191,7 @@ fun NodeModelPickerContent(
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp),
                         ) {
-                            // Node header + refresh models icon
+                            // Node header + wake/refresh controls
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -247,6 +267,26 @@ fun NodeModelPickerContent(
                                     )
                                 }
 
+                                if (node.canWake && (health.status == NodeReachability.OFFLINE || wakeProgress?.isInProgress == true)) {
+                                    if (wakeProgress?.isInProgress == true) {
+                                        IconButton(onClick = { onCancelWakeNode(node.id) }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Cancel waking ${node.name}",
+                                                tint = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                    } else {
+                                        IconButton(onClick = { onWakeNode(node) }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                                contentDescription = "Wake ${node.name}",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                }
+
                                 IconButton(
                                     onClick = { onRefreshNode(node.id) },
                                     enabled = !isRefreshing,
@@ -262,6 +302,28 @@ fun NodeModelPickerContent(
                                             contentDescription = "Refresh models for ${node.name}",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                    }
+                                }
+                            }
+
+                            if (wakeProgress != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = wakeProgress.detail ?: "Waking ${node.name}\u2026",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = when (wakeProgress.phase) {
+                                            WakePhase.FAILED -> MaterialTheme.colorScheme.error
+                                            WakePhase.AWAKE -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                    if (wakeProgress.isInProgress) {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                                     }
                                 }
                             }
@@ -296,9 +358,15 @@ fun NodeModelPickerContent(
                                     }
                                 }
                             } else {
+                                val runtimeByModel = modelRuntimeByNodeId[node.id].orEmpty()
+                                val hasAnyLoadState = runtimeByModel.values.any {
+                                    it.loadState != ModelLoadState.UNKNOWN
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 node.cachedModels.forEach { model ->
                                     val isSelected = node.id == selectedNodeId && model == selectedModelName
+                                    val runtime = runtimeByModel[model]
+                                    val compactMeta = runtime?.formatCompactMeta()
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -308,20 +376,63 @@ fun NodeModelPickerContent(
                                             .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            text = model,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                            ),
-                                            color = if (isSelected) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                        Column(
                                             modifier = Modifier.weight(1f),
-                                        )
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = model,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                ),
+                                                color = if (isSelected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (compactMeta != null) {
+                                                Text(
+                                                    text = compactMeta,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                        if (hasAnyLoadState) {
+                                            when (runtime?.loadState) {
+                                                ModelLoadState.LOADED -> {
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                                                    ) {
+                                                        Text(
+                                                            text = "Loaded",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                        )
+                                                    }
+                                                }
+
+                                                ModelLoadState.NOT_LOADED -> {
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(
+                                                        text = "Not loaded",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                                        maxLines = 1,
+                                                    )
+                                                }
+
+                                                else -> Unit
+                                            }
+                                        }
                                         if (isSelected) {
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Icon(
@@ -361,9 +472,9 @@ fun NodeModelPickerContent(
     }
 }
 
-@Preview(showBackground = true)
+@Preview(showBackground = true, widthDp = 390)
 @Composable
-private fun NodeModelPickerPreviewDark() {
+fun NodeModelPickerPreviewDark() {
     val sampleNodes = listOf(
         ServerNode(
             id = "n1",
@@ -386,8 +497,25 @@ private fun NodeModelPickerPreviewDark() {
                 nodes = sampleNodes,
                 activeRouteByNodeId = mapOf("n1" to ActiveRoute.DIRECT_WIFI),
                 nodeHealthByNodeId = mapOf(
-                    "n1" to NodeHealth(status = NodeReachability.OFFLINE, checkedAtMs = 1L, detail = "Offline"),
+                    "n1" to NodeHealth(status = NodeReachability.ONLINE, checkedAtMs = 1L, latencyMs = 12L),
                     "n2" to NodeHealth(status = NodeReachability.ONLINE, checkedAtMs = 1L, latencyMs = 32L),
+                ),
+                modelRuntimeByNodeId = mapOf(
+                    "n1" to mapOf(
+                        "qwen2.5-32b-instruct" to ModelRuntimeInfo(
+                            id = "qwen2.5-32b-instruct",
+                            loadState = ModelLoadState.LOADED,
+                            loadedContextLength = 32_768,
+                            maxContextLength = 131_072,
+                            quantization = "Q4_K_M",
+                        ),
+                        "deepseek-r1-distill-32b" to ModelRuntimeInfo(
+                            id = "deepseek-r1-distill-32b",
+                            loadState = ModelLoadState.NOT_LOADED,
+                            maxContextLength = 65_536,
+                            quantization = "Q4_K_M",
+                        ),
+                    ),
                 ),
                 selectedNodeId = "n1",
                 selectedModelName = "qwen2.5-32b-instruct",

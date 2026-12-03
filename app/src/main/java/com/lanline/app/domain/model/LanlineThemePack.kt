@@ -5,6 +5,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 const val THEME_PACK_SCHEMA_VERSION = 1
 
@@ -357,11 +360,46 @@ object ThemePackCodec {
         return String.format(Locale.US, "#%06X", rgb)
     }
 
+    fun ensureOpaque(argb: Long): Long = 0xFF000000L or (argb and 0x00FFFFFFL)
+
+    private fun parseOpaqueHexColor(raw: String?): Long? = parseHexColor(raw)?.let(::ensureOpaque)
+
     fun relativeLuminance(argb: Long): Double {
         val r = ((argb shr 16) and 0xFF) / 255.0
         val g = ((argb shr 8) and 0xFF) / 255.0
         val b = (argb and 0xFF) / 255.0
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    private fun srgbLinearChannel(channel: Double): Double =
+        if (channel <= 0.03928) channel / 12.92 else ((channel + 0.055) / 1.055).pow(2.4)
+
+    private fun wcagLuminance(argb: Long): Double {
+        val r = srgbLinearChannel(((argb shr 16) and 0xFF) / 255.0)
+        val g = srgbLinearChannel(((argb shr 8) and 0xFF) / 255.0)
+        val b = srgbLinearChannel((argb and 0xFF) / 255.0)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fun contrastRatio(fgArgb: Long, bgArgb: Long): Double {
+        val l1 = wcagLuminance(fgArgb)
+        val l2 = wcagLuminance(bgArgb)
+        val lighter = max(l1, l2)
+        val darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fun ensureReadableOnColor(
+        candidateArgb: Long?,
+        backgroundArgb: Long,
+        minContrastRatio: Double = 3.0,
+    ): Long {
+        val bg = ensureOpaque(backgroundArgb)
+        val candidate = candidateArgb?.let(::ensureOpaque)
+        if (candidate != null && contrastRatio(candidate, bg) >= minContrastRatio) {
+            return candidate
+        }
+        return contrastingOnColor(bg)
     }
 
     fun contrastingOnColor(backgroundArgb: Long): Long =
@@ -382,8 +420,9 @@ object ThemePackCodec {
     }
 
     /**
-     * Resolves all color slots for [pack], cleanly deriving any omitted optional shades so
-     * minimal custom or AI-generated theme packs still have high readability.
+     * Resolves all color slots for [pack], cleanly deriving any omitted optional shades,
+     * forcing solid slots to stay opaque, and enforcing minimum text contrast so custom
+     * or AI-generated theme packs never become unreadable.
      */
     fun resolveColors(pack: LanlineThemePack): ResolvedThemeColors {
         val c = pack.colors
@@ -395,65 +434,64 @@ object ThemePackCodec {
         val defaultTertiary = if (dark) 0xFF6DD58CL else 0xFF146C2EL
         val defaultError = if (dark) 0xFFF2B8B5L else 0xFFB3261EL
 
-        val background = parseHexColor(c.background) ?: defaultBg
-        val surface = parseHexColor(c.surface) ?: background
+        val background = parseOpaqueHexColor(c.background) ?: defaultBg
+        val surface = parseOpaqueHexColor(c.surface) ?: background
         val liftTarget = if (dark) 0xFFFFFFFFL else 0xFF000000L
 
-        val surfaceLow = parseHexColor(c.surfaceLow)
+        val surfaceLow = parseOpaqueHexColor(c.surfaceLow)
             ?: blendArgb(surface, liftTarget, if (dark) 0.04 else 0.03)
-        val surfaceContainer = parseHexColor(c.surfaceContainer)
+        val surfaceContainer = parseOpaqueHexColor(c.surfaceContainer)
             ?: blendArgb(surface, liftTarget, if (dark) 0.07 else 0.05)
-        val surfaceHigh = parseHexColor(c.surfaceHigh)
+        val surfaceHigh = parseOpaqueHexColor(c.surfaceHigh)
             ?: blendArgb(surface, liftTarget, if (dark) 0.12 else 0.09)
-        val surfaceHighest = parseHexColor(c.surfaceHighest)
+        val surfaceHighest = parseOpaqueHexColor(c.surfaceHighest)
             ?: blendArgb(surface, liftTarget, if (dark) 0.17 else 0.13)
 
-        val onSurface = parseHexColor(c.onSurface) ?: contrastingOnColor(surface)
-        val onSurfaceVariant = parseHexColor(c.onSurfaceVariant)
-            ?: blendArgb(onSurface, surface, 0.28)
+        val onSurface = ensureReadableOnColor(parseOpaqueHexColor(c.onSurface), surface)
+        val onSurfaceVariant = ensureReadableOnColor(
+            candidateArgb = parseOpaqueHexColor(c.onSurfaceVariant) ?: blendArgb(onSurface, surface, 0.28),
+            backgroundArgb = surface,
+            minContrastRatio = 2.6,
+        )
 
-        val primary = parseHexColor(c.primary) ?: defaultPrimary
-        val onPrimary = parseHexColor(c.onPrimary) ?: contrastingOnColor(primary)
-        val primaryContainer = parseHexColor(c.primaryContainer)
+        val primary = parseOpaqueHexColor(c.primary) ?: defaultPrimary
+        val onPrimary = ensureReadableOnColor(parseOpaqueHexColor(c.onPrimary), primary)
+        val primaryContainer = parseOpaqueHexColor(c.primaryContainer)
             ?: blendArgb(surface, primary, if (dark) 0.28 else 0.18)
-        val onPrimaryContainer = parseHexColor(c.onPrimaryContainer)
-            ?: contrastingOnColor(primaryContainer)
+        val onPrimaryContainer = ensureReadableOnColor(parseOpaqueHexColor(c.onPrimaryContainer), primaryContainer)
 
-        val secondary = parseHexColor(c.secondary) ?: defaultSecondary
-        val onSecondary = parseHexColor(c.onSecondary) ?: contrastingOnColor(secondary)
-        val secondaryContainer = parseHexColor(c.secondaryContainer)
+        val secondary = parseOpaqueHexColor(c.secondary) ?: defaultSecondary
+        val onSecondary = ensureReadableOnColor(parseOpaqueHexColor(c.onSecondary), secondary)
+        val secondaryContainer = parseOpaqueHexColor(c.secondaryContainer)
             ?: blendArgb(surface, secondary, if (dark) 0.24 else 0.16)
-        val onSecondaryContainer = parseHexColor(c.onSecondaryContainer)
-            ?: contrastingOnColor(secondaryContainer)
+        val onSecondaryContainer = ensureReadableOnColor(parseOpaqueHexColor(c.onSecondaryContainer), secondaryContainer)
 
-        val tertiary = parseHexColor(c.tertiary) ?: defaultTertiary
-        val onTertiary = parseHexColor(c.onTertiary) ?: contrastingOnColor(tertiary)
-        val tertiaryContainer = parseHexColor(c.tertiaryContainer)
+        val tertiary = parseOpaqueHexColor(c.tertiary) ?: defaultTertiary
+        val onTertiary = ensureReadableOnColor(parseOpaqueHexColor(c.onTertiary), tertiary)
+        val tertiaryContainer = parseOpaqueHexColor(c.tertiaryContainer)
             ?: blendArgb(surface, tertiary, if (dark) 0.24 else 0.16)
-        val onTertiaryContainer = parseHexColor(c.onTertiaryContainer)
-            ?: contrastingOnColor(tertiaryContainer)
+        val onTertiaryContainer = ensureReadableOnColor(parseOpaqueHexColor(c.onTertiaryContainer), tertiaryContainer)
 
-        val outline = parseHexColor(c.outline) ?: blendArgb(surface, onSurface, 0.35)
-        val outlineVariant = parseHexColor(c.outlineVariant) ?: blendArgb(surface, onSurface, 0.20)
+        val outline = parseOpaqueHexColor(c.outline) ?: blendArgb(surface, onSurface, 0.35)
+        val outlineVariant = parseOpaqueHexColor(c.outlineVariant) ?: blendArgb(surface, onSurface, 0.20)
 
-        val error = parseHexColor(c.error) ?: defaultError
-        val onError = parseHexColor(c.onError) ?: contrastingOnColor(error)
-        val errorContainer = parseHexColor(c.errorContainer)
+        val error = parseOpaqueHexColor(c.error) ?: defaultError
+        val onError = ensureReadableOnColor(parseOpaqueHexColor(c.onError), error)
+        val errorContainer = parseOpaqueHexColor(c.errorContainer)
             ?: blendArgb(surface, error, if (dark) 0.30 else 0.16)
-        val onErrorContainer = parseHexColor(c.onErrorContainer)
-            ?: contrastingOnColor(errorContainer)
+        val onErrorContainer = ensureReadableOnColor(parseOpaqueHexColor(c.onErrorContainer), errorContainer)
 
-        val topBarStart = parseHexColor(c.topBarStart) ?: background
-        val topBarEnd = parseHexColor(c.topBarEnd) ?: topBarStart
-        val onTopBar = parseHexColor(c.onTopBar) ?: contrastingOnColor(topBarStart)
+        val topBarStart = parseOpaqueHexColor(c.topBarStart) ?: background
+        val topBarEnd = parseOpaqueHexColor(c.topBarEnd) ?: topBarStart
+        val onTopBar = ensureReadableOnColor(parseOpaqueHexColor(c.onTopBar), topBarStart)
 
-        val welcomeBackdrop = parseHexColor(c.welcomeBackdrop) ?: background
-        val chatCanvas = parseHexColor(c.chatCanvas) ?: background
-        val userBubble = parseHexColor(c.userBubble) ?: surfaceHigh
-        val onUserBubble = parseHexColor(c.onUserBubble) ?: contrastingOnColor(userBubble)
-        val codeBlockBackground = parseHexColor(c.codeBlockBackground) ?: surfaceHighest
-        val onCodeBlock = parseHexColor(c.onCodeBlock) ?: contrastingOnColor(codeBlockBackground)
-        val accentTrim = parseHexColor(c.accentTrim) ?: primary
+        val welcomeBackdrop = parseOpaqueHexColor(c.welcomeBackdrop) ?: background
+        val chatCanvas = parseOpaqueHexColor(c.chatCanvas) ?: background
+        val userBubble = parseOpaqueHexColor(c.userBubble) ?: surfaceHigh
+        val onUserBubble = ensureReadableOnColor(parseOpaqueHexColor(c.onUserBubble), userBubble)
+        val codeBlockBackground = parseOpaqueHexColor(c.codeBlockBackground) ?: surfaceHighest
+        val onCodeBlock = ensureReadableOnColor(parseOpaqueHexColor(c.onCodeBlock), codeBlockBackground)
+        val accentTrim = parseOpaqueHexColor(c.accentTrim) ?: primary
 
         return ResolvedThemeColors(
             primary = primary,

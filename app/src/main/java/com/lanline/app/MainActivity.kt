@@ -30,10 +30,15 @@ data class OpenSessionRequest(
     val sessionId: String,
 )
 
+data class AssistLaunchRequest(
+    val eventId: String = UUID.randomUUID().toString(),
+)
+
 class MainActivity : ComponentActivity() {
 
     private val incomingShareFlow = MutableStateFlow<IncomingSharePayload?>(null)
     private val openSessionFlow = MutableStateFlow<OpenSessionRequest?>(null)
+    private val assistLaunchFlow = MutableStateFlow<AssistLaunchRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,6 +59,7 @@ class MainActivity : ComponentActivity() {
             )
             val incomingShare by incomingShareFlow.collectAsStateWithLifecycle()
             val openSessionRequest by openSessionFlow.collectAsStateWithLifecycle()
+            val assistLaunchRequest by assistLaunchFlow.collectAsStateWithLifecycle()
             val systemDark = isSystemInDarkTheme()
 
             val lightStatusBarIcons = activeThemePack?.let { pack ->
@@ -99,6 +105,12 @@ class MainActivity : ComponentActivity() {
                                 openSessionFlow.value = null
                             }
                         },
+                        assistLaunchRequest = assistLaunchRequest,
+                        onConsumeAssistLaunchRequest = { handledEventId ->
+                            if (assistLaunchFlow.value?.eventId == handledEventId) {
+                                assistLaunchFlow.value = null
+                            }
+                        },
                     )
                 }
             }
@@ -117,6 +129,9 @@ class MainActivity : ComponentActivity() {
             ?.takeIf { it.isNotBlank() }
         if (sessionId != null) {
             openSessionFlow.value = OpenSessionRequest(sessionId = sessionId)
+        }
+        if (intent.action == Intent.ACTION_ASSIST) {
+            assistLaunchFlow.value = AssistLaunchRequest()
         }
         val parsedShare = IncomingShareParser.parseIntent(intent)
         if (parsedShare != null) {

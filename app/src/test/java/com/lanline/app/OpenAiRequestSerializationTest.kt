@@ -134,20 +134,28 @@ class OpenAiRequestSerializationTest {
 
     @Test
     fun `message builder encodes images as multimodal parts and caps inline history images`() {
-        val messages = (1..5).map { idx ->
-            ChatMessage(
-                id = "m$idx",
-                sessionId = "s1",
-                role = MessageRole.USER,
-                content = "Photo $idx",
-                attachments = listOf(
-                    ChatAttachment(
-                        id = "img$idx",
-                        type = AttachmentType.IMAGE,
-                        displayName = "photo_$idx.jpg",
-                        mimeType = "image/jpeg",
-                        localPath = "/tmp/img$idx.jpg",
+        val messages = (1..5).flatMap { idx ->
+            listOf(
+                ChatMessage(
+                    id = "u$idx",
+                    sessionId = "s1",
+                    role = MessageRole.USER,
+                    content = "Photo $idx",
+                    attachments = listOf(
+                        ChatAttachment(
+                            id = "img$idx",
+                            type = AttachmentType.IMAGE,
+                            displayName = "photo_$idx.jpg",
+                            mimeType = "image/jpeg",
+                            localPath = "/tmp/img$idx.jpg",
+                        ),
                     ),
+                ),
+                ChatMessage(
+                    id = "a$idx",
+                    sessionId = "s1",
+                    role = MessageRole.ASSISTANT,
+                    content = "Saw photo $idx.",
                 ),
             )
         }
@@ -160,14 +168,15 @@ class OpenAiRequestSerializationTest {
             maxInlineImages = 2,
         )
 
-        assertEquals(5, built.size)
-        // Older 3 turns fall back to plain string with placeholder note.
-        assertTrue(built[0].content is JsonPrimitive)
-        assertTrue((built[0].content as JsonPrimitive).content.contains("[Earlier attached image: photo_1.jpg]"))
-        assertTrue(built[2].content is JsonPrimitive)
+        val userTurns = built.filter { it.role == "user" }
+        assertEquals(5, userTurns.size)
+        // Older 3 user turns fall back to plain string with placeholder note.
+        assertTrue(userTurns[0].content is JsonPrimitive)
+        assertTrue((userTurns[0].content as JsonPrimitive).content.contains("[Earlier attached image: photo_1.jpg]"))
+        assertTrue(userTurns[2].content is JsonPrimitive)
 
-        // Most recent 2 turns carry inline OpenAI multimodal arrays.
-        val fourthParts = built[3].content as JsonArray
+        // Most recent 2 user turns carry inline OpenAI multimodal arrays.
+        val fourthParts = userTurns[3].content as JsonArray
         assertEquals(2, fourthParts.size)
         assertEquals("text", (fourthParts[0] as JsonObject)["type"]?.jsonPrimitive?.content)
         assertEquals("image_url", (fourthParts[1] as JsonObject)["type"]?.jsonPrimitive?.content)
@@ -176,11 +185,179 @@ class OpenAiRequestSerializationTest {
             (fourthParts[1] as JsonObject)["image_url"]?.jsonObject?.get("url")?.jsonPrimitive?.content,
         )
 
-        val fifthParts = built[4].content as JsonArray
+        val fifthParts = userTurns[4].content as JsonArray
         assertEquals(
             "data:image/jpeg;base64,FAKE_img5",
             (fifthParts[1] as JsonObject)["image_url"]?.jsonObject?.get("url")?.jsonPrimitive?.content,
         )
+    }
+
+    @Test
+    fun `message builder merges consecutive user turns after an errored reply`() {
+        val history = listOf(
+            ChatMessage(
+                id = "m1",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "First question",
+            ),
+            ChatMessage(
+                id = "m2",
+                sessionId = "s1",
+                role = MessageRole.ASSISTANT,
+                content = "Partial broken text",
+                status = MessageStatus.ERROR,
+                errorMessage = "Server disconnected",
+            ),
+            ChatMessage(
+                id = "m3",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Second question",
+            ),
+        )
+
+        val built = OpenAiMessageBuilder.buildMessages(
+            history = history,
+            systemPrompt = "Be helpful.",
+            readFileText = { null },
+            readImageDataUrl = { null },
+        )
+
+        assertEquals(2, built.size)
+        assertEquals("system", built[0].role)
+        assertEquals("user", built[1].role)
+        assertEquals("First question\n\nSecond question", (built[1].content as JsonPrimitive).content)
+    }
+
+    @Test
+    fun `message builder merges consecutive user turns after a thinking-only stopped reply`() {
+        val history = listOf(
+            ChatMessage(
+                id = "m1",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Solve this puzzle",
+            ),
+            ChatMessage(
+                id = "m2",
+                sessionId = "s1",
+                role = MessageRole.ASSISTANT,
+                content = "",
+                reasoningContent = "Let me think step by step...",
+                status = MessageStatus.STOPPED,
+            ),
+            ChatMessage(
+                id = "m3",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Actually just give me a hint",
+            ),
+        )
+
+        val built = OpenAiMessageBuilder.buildMessages(
+            history = history,
+            systemPrompt = null,
+            readFileText = { null },
+            readImageDataUrl = { null },
+        )
+
+        assertEquals(1, built.size)
+        assertEquals("user", built[0].role)
+        assertEquals(
+            "Solve this puzzle\n\nActually just give me a hint",
+            (built[0].content as JsonPrimitive).content,
+        )
+    }
+
+    @Test
+    fun `message builder merges text and image turns from the same role without losing attachments`() {
+        val img = ChatAttachment(
+            id = "img1",
+            type = AttachmentType.IMAGE,
+            displayName = "board.jpg",
+            mimeType = "image/jpeg",
+            localPath = "/tmp/board.jpg",
+        )
+        val history = listOf(
+            ChatMessage(
+                id = "m1",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Check this photo",
+                attachments = listOf(img),
+            ),
+            ChatMessage(
+                id = "m2",
+                sessionId = "s1",
+                role = MessageRole.ASSISTANT,
+                content = "",
+                status = MessageStatus.ERROR,
+                errorMessage = "Timed out",
+            ),
+            ChatMessage(
+                id = "m3",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Can you read the top line?",
+            ),
+        )
+
+        val built = OpenAiMessageBuilder.buildMessages(
+            history = history,
+            systemPrompt = null,
+            readFileText = { null },
+            readImageDataUrl = { "data:image/jpeg;base64,BOARD" },
+        )
+
+        assertEquals(1, built.size)
+        assertEquals("user", built[0].role)
+        val parts = built[0].content as JsonArray
+        assertEquals(2, parts.size)
+        assertEquals(
+            "Check this photo\n\nCan you read the top line?",
+            (parts[0] as JsonObject)["text"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "data:image/jpeg;base64,BOARD",
+            (parts[1] as JsonObject)["image_url"]?.jsonObject?.get("url")?.jsonPrimitive?.content,
+        )
+    }
+
+    @Test
+    fun `message builder preserves partial stopped assistant replies so roles stay alternating`() {
+        val history = listOf(
+            ChatMessage(
+                id = "m1",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Write a story",
+            ),
+            ChatMessage(
+                id = "m2",
+                sessionId = "s1",
+                role = MessageRole.ASSISTANT,
+                content = "Once upon a time",
+                status = MessageStatus.STOPPED,
+            ),
+            ChatMessage(
+                id = "m3",
+                sessionId = "s1",
+                role = MessageRole.USER,
+                content = "Continue",
+            ),
+        )
+
+        val built = OpenAiMessageBuilder.buildMessages(
+            history = history,
+            systemPrompt = null,
+            readFileText = { null },
+            readImageDataUrl = { null },
+        )
+
+        assertEquals(3, built.size)
+        assertEquals(listOf("user", "assistant", "user"), built.map { it.role })
+        assertEquals("Once upon a time", (built[1].content as JsonPrimitive).content)
     }
 
     @Test

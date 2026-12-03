@@ -24,29 +24,43 @@ class VoiceDictationController(
     private val onFinalDraftUpdate: (String) -> Unit,
     private val onFallbackToSystemDialog: () -> Unit,
     private val onErrorMessage: (String) -> Unit,
+    private val onNoMatch: (() -> Unit)? = null,
 ) {
     private val appContext = context.applicationContext
     private var recognizer: SpeechRecognizer? = null
     private var seedDraft: String = ""
+    private var activeAllowSystemFallback: Boolean = true
 
     var isListening by mutableStateOf(false)
         private set
 
-    fun startInline(currentDraft: String) {
+    fun startInline(
+        currentDraft: String,
+        allowSystemFallback: Boolean = true,
+    ): Boolean {
         if (isListening) {
             stop()
-            return
+            return false
         }
+        activeAllowSystemFallback = allowSystemFallback
         if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            onFallbackToSystemDialog()
-            return
+            if (allowSystemFallback) {
+                onFallbackToSystemDialog()
+            } else {
+                onErrorMessage("No speech recognition service is available on this phone.")
+            }
+            return false
         }
 
         seedDraft = currentDraft.trimEnd()
         val instance = ensureRecognizer()
         if (instance == null) {
-            onFallbackToSystemDialog()
-            return
+            if (allowSystemFallback) {
+                onFallbackToSystemDialog()
+            } else {
+                onErrorMessage("Could not start speech recognition on this phone.")
+            }
+            return false
         }
 
         val intent = buildSpeechIntent(includePartial = true)
@@ -56,8 +70,14 @@ class VoiceDictationController(
         }.isSuccess
         if (!started) {
             isListening = false
-            onFallbackToSystemDialog()
+            if (allowSystemFallback) {
+                onFallbackToSystemDialog()
+            } else {
+                onErrorMessage("Could not start listening right now.")
+            }
+            return false
         }
+        return true
     }
 
     fun stop() {
@@ -104,7 +124,15 @@ class VoiceDictationController(
 
         override fun onResults(results: Bundle?) {
             isListening = false
-            val spoken = extractTopTranscript(results) ?: return
+            val spoken = extractTopTranscript(results)
+            if (spoken == null) {
+                if (onNoMatch != null) {
+                    onNoMatch.invoke()
+                } else {
+                    onErrorMessage("Didn't catch that. Tap the mic to try again.")
+                }
+                return
+            }
             onFinalDraftUpdate(mergeSpokenText(seedDraft, spoken))
         }
 
@@ -113,7 +141,13 @@ class VoiceDictationController(
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                -> onErrorMessage("Didn't catch that. Tap the mic to try again.")
+                -> {
+                    if (onNoMatch != null) {
+                        onNoMatch.invoke()
+                    } else {
+                        onErrorMessage("Didn't catch that. Tap the mic to try again.")
+                    }
+                }
 
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                     onErrorMessage("Microphone permission is required for voice input.")
@@ -125,7 +159,24 @@ class VoiceDictationController(
                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
                 -> onErrorMessage("Speech recognition needs a network connection or offline voice pack.")
 
-                else -> onFallbackToSystemDialog()
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                SpeechRecognizer.ERROR_CLIENT,
+                -> {
+                    release()
+                    if (activeAllowSystemFallback) {
+                        onFallbackToSystemDialog()
+                    } else {
+                        onErrorMessage("Voice recognition got busy. Tap Speak to try again.")
+                    }
+                }
+
+                else -> {
+                    if (activeAllowSystemFallback) {
+                        onFallbackToSystemDialog()
+                    } else {
+                        onErrorMessage("Speech recognition stopped unexpectedly. Tap Speak to try again.")
+                    }
+                }
             }
         }
     }
@@ -163,12 +214,14 @@ fun rememberVoiceDictationController(
     onFinalDraftUpdate: (String) -> Unit,
     onFallbackToSystemDialog: () -> Unit,
     onErrorMessage: (String) -> Unit,
+    onNoMatch: (() -> Unit)? = null,
 ): VoiceDictationController {
     val context = LocalContext.current
     val liveCb by rememberUpdatedState(onLiveDraftUpdate)
     val finalCb by rememberUpdatedState(onFinalDraftUpdate)
     val fallbackCb by rememberUpdatedState(onFallbackToSystemDialog)
     val errorCb by rememberUpdatedState(onErrorMessage)
+    val noMatchCb by rememberUpdatedState(onNoMatch)
 
     val controller = remember(context) {
         VoiceDictationController(
@@ -177,6 +230,14 @@ fun rememberVoiceDictationController(
             onFinalDraftUpdate = { finalCb(it) },
             onFallbackToSystemDialog = { fallbackCb() },
             onErrorMessage = { errorCb(it) },
+            onNoMatch = {
+                val handler = noMatchCb
+                if (handler != null) {
+                    handler()
+                } else {
+                    errorCb("Didn't catch that. Tap the mic to try again.")
+                }
+            },
         )
     }
     DisposableEffect(controller) {

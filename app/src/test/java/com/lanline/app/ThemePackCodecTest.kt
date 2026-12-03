@@ -107,6 +107,34 @@ class ThemePackCodecTest {
     }
 
     @Test
+    fun resolveColors_forcesOpaqueColorsAndCorrectsUnreadableContrast() {
+        val unreadable = LanlineThemePack(
+            id = "custom-low-contrast",
+            name = "Invisible Theme",
+            isDark = true,
+            colors = LanlineThemeColors(
+                background = "#00112233", // transparent 8-digit hex must become opaque
+                chatCanvas = "#111111",
+                onSurface = "#151515", // dark-on-dark unreadable text
+                userBubble = "#F5F5F5",
+                onUserBubble = "#EEEEEE", // light-on-light unreadable text
+                primary = "#D9A84E",
+                onPrimary = "#D8A74D", // same-color text on button
+            ),
+        )
+        val resolved = ThemePackCodec.resolveColors(unreadable)
+
+        // All resolved colors must be fully opaque (alpha == 0xFF)
+        assertEquals(0xFF000000L, resolved.background and 0xFF000000L)
+        assertEquals(0xFF112233L, resolved.background)
+
+        // Unreadable foreground colors must be corrected to pass WCAG AA readability (>= 4.5:1)
+        assertTrue(ThemePackCodec.contrastRatio(resolved.onSurface, resolved.chatCanvas) >= 4.5)
+        assertTrue(ThemePackCodec.contrastRatio(resolved.onUserBubble, resolved.userBubble) >= 4.5)
+        assertTrue(ThemePackCodec.contrastRatio(resolved.onPrimary, resolved.primary) >= 4.5)
+    }
+
+    @Test
     fun encodeAndDecodeStored_roundTripsBuiltInsCleanly() {
         listOf(BuiltInThemes.CastleKeep, BuiltInThemes.Lanline98).forEach { pack ->
             val encoded = ThemePackCodec.encode(pack)

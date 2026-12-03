@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.room.withTransaction
 import com.lanline.app.domain.model.ChatAttachment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
@@ -32,7 +33,8 @@ class LocalBackupManager(
 ) {
     private val appContext = context.applicationContext
 
-    suspend fun exportBackup(destinationUri: Uri): Result<BackupExportResult> = withContext(Dispatchers.IO) {
+    suspend fun exportBackup(destinationUri: Uri): Result<BackupExportResult> =
+        withContext(Dispatchers.IO + NonCancellable) {
         runCatching {
             val nodes = database.serverNodeDao().getAll()
             val folders = database.chatFolderDao().getAll()
@@ -76,6 +78,10 @@ class LocalBackupManager(
                     reasoningContent = entity.reasoningContent,
                     activityLog = entity.activityLog,
                     thinkingDurationMs = entity.thinkingDurationMs,
+                    finishReason = entity.finishReason,
+                    promptTokens = entity.promptTokens,
+                    completionTokens = entity.completionTokens,
+                    generationDurationMs = entity.generationDurationMs,
                     attachments = refs,
                     status = entity.status,
                     errorMessage = entity.errorMessage,
@@ -153,7 +159,7 @@ class LocalBackupManager(
     suspend fun restoreBackup(
         sourceUri: Uri,
         mode: BackupRestoreMode,
-    ): Result<BackupRestoreResult> = withContext(Dispatchers.IO) {
+    ): Result<BackupRestoreResult> = withContext(Dispatchers.IO + NonCancellable) {
         val stagingDir = File(appContext.cacheDir, "restore_staging_${UUID.randomUUID()}")
         try {
             stagingDir.mkdirs()
@@ -440,6 +446,8 @@ class LocalBackupManager(
         defaultSystemPrompt = defaultSystemPrompt,
         defaultTemperature = defaultTemperature,
         defaultMaxTokens = defaultMaxTokens,
+        wakeMacAddress = wakeMacAddress,
+        wakeWebhookUrl = wakeWebhookUrl,
         cachedModelsJson = cachedModelsJson,
         lastCheckedAt = lastCheckedAt,
         createdAt = createdAt,
@@ -455,6 +463,8 @@ class LocalBackupManager(
         defaultSystemPrompt = defaultSystemPrompt,
         defaultTemperature = defaultTemperature,
         defaultMaxTokens = defaultMaxTokens,
+        wakeMacAddress = wakeMacAddress,
+        wakeWebhookUrl = wakeWebhookUrl,
         cachedModelsJson = cachedModelsJson,
         lastCheckedAt = lastCheckedAt,
         createdAt = createdAt,
@@ -537,6 +547,10 @@ class LocalBackupManager(
             reasoningContent = reasoningContent,
             activityLog = activityLog,
             thinkingDurationMs = thinkingDurationMs,
+            finishReason = finishReason,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            generationDurationMs = generationDurationMs,
             attachmentsJson = AttachmentStorageManager.encodeAttachments(restoredAttachments),
             status = status,
             errorMessage = errorMessage,

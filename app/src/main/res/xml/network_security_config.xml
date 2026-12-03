@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     Allows cleartext HTTP traffic for self-hosted home Wi-Fi LAN servers
-    (e.g. LM Studio on :1234 and Hermes Agent on :8642) and future Milestone 2
-    127.0.0.1 local tsnet loopback proxies. HTTPS endpoints continue to use
-    standard system certificate verification.
+    (e.g. LM Studio on :1234 and Hermes Agent on :8642) and the embedded
+    127.0.0.1 tsnet loopback proxy. HTTPS endpoints trust both system CAs
+    and user-installed certificates (matching Go's TLS trust roots on Tailscale).
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
+            <certificates src="user" />
         </trust-anchors>
     </base-config>
 </network-security-config>

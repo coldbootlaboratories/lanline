@@ -14,6 +14,8 @@ data class ServerNodeEntity(
     val defaultSystemPrompt: String? = null,
     val defaultTemperature: Double? = null,
     val defaultMaxTokens: Int? = null,
+    val wakeMacAddress: String? = null,
+    val wakeWebhookUrl: String? = null,
     val cachedModelsJson: String,
     val lastCheckedAt: Long?,
     val createdAt: Long,

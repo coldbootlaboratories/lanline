@@ -39,6 +39,10 @@ interface ChatMessageDao {
             reasoningContent = :reasoningContent,
             activityLog = :activityLog,
             thinkingDurationMs = :thinkingDurationMs,
+            finishReason = :finishReason,
+            promptTokens = :promptTokens,
+            completionTokens = :completionTokens,
+            generationDurationMs = :generationDurationMs,
             status = :status,
             errorMessage = :errorMessage
         WHERE id = :id
@@ -50,6 +54,10 @@ interface ChatMessageDao {
         reasoningContent: String?,
         activityLog: String?,
         thinkingDurationMs: Long?,
+        finishReason: String?,
+        promptTokens: Int?,
+        completionTokens: Int?,
+        generationDurationMs: Long?,
         status: String,
         errorMessage: String?,
     )

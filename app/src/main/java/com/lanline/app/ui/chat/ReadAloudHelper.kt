@@ -21,10 +21,14 @@ import java.util.Locale
 class ReadAloudController(
     context: Context,
     private val onUnavailable: (String) -> Unit,
+    private val onSpeechFinished: (String) -> Unit = {},
+    private val onSpeechError: (String) -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var engine: TextToSpeech? = null
     private var engineReady = false
+    private var engineFailed = false
+    private var unavailableReason: String? = null
     private var pendingUtterance: Pair<String, String>? = null
     private var activeFinalUtteranceId: String? = null
 
@@ -36,33 +40,70 @@ class ReadAloudController(
         engine = TextToSpeech(appCtx) { status ->
             mainHandler.post {
                 if (status == TextToSpeech.SUCCESS) {
-                    engineReady = true
-                    engine?.let { tts ->
-                        tts.language = Locale.getDefault()
-                        tts.setOnUtteranceProgressListener(
-                            object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) = Unit
+                    val tts = engine
+                    val langResult = runCatching {
+                        tts?.setLanguage(Locale.getDefault()) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                    }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
 
-                                override fun onDone(utteranceId: String?) {
-                                    mainHandler.post {
-                                        if (utteranceId == activeFinalUtteranceId) {
-                                            speakingMessageId = null
-                                            activeFinalUtteranceId = null
+                    if (tts == null ||
+                        langResult == TextToSpeech.LANG_MISSING_DATA ||
+                        langResult == TextToSpeech.LANG_NOT_SUPPORTED
+                    ) {
+                        engineReady = false
+                        engineFailed = true
+                        val reason = "No text-to-speech voice is installed for this language on your phone."
+                        unavailableReason = reason
+                        val hadPending = pendingUtterance != null
+                        pendingUtterance = null
+                        clearSpeakingState()
+                        if (hadPending) {
+                            onUnavailable(reason)
+                        }
+                        return@post
+                    }
+
+                    engineReady = true
+                    engineFailed = false
+                    unavailableReason = null
+                    tts.setOnUtteranceProgressListener(
+                        object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) = Unit
+
+                            override fun onDone(utteranceId: String?) {
+                                mainHandler.post {
+                                    if (utteranceId == activeFinalUtteranceId) {
+                                        val finishedId = speakingMessageId
+                                        speakingMessageId = null
+                                        activeFinalUtteranceId = null
+                                        if (finishedId != null) {
+                                            onSpeechFinished(finishedId)
                                         }
                                     }
                                 }
+                            }
 
-                                @Deprecated("Deprecated in Android SDK")
-                                override fun onError(utteranceId: String?) {
-                                    mainHandler.post { clearSpeakingState() }
+                            @Deprecated("Deprecated in Android SDK")
+                            override fun onError(utteranceId: String?) {
+                                mainHandler.post {
+                                    val failedId = speakingMessageId
+                                    clearSpeakingState()
+                                    if (failedId != null) {
+                                        onSpeechError("Could not finish reading aloud on this phone.")
+                                    }
                                 }
+                            }
 
-                                override fun onError(utteranceId: String?, errorCode: Int) {
-                                    mainHandler.post { clearSpeakingState() }
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                mainHandler.post {
+                                    val failedId = speakingMessageId
+                                    clearSpeakingState()
+                                    if (failedId != null) {
+                                        onSpeechError("Could not finish reading aloud on this phone.")
+                                    }
                                 }
-                            },
-                        )
-                    }
+                            }
+                        },
+                    )
                     val queued = pendingUtterance
                     pendingUtterance = null
                     if (queued != null) {
@@ -70,8 +111,15 @@ class ReadAloudController(
                     }
                 } else {
                     engineReady = false
+                    engineFailed = true
+                    val reason = "Text-to-speech is not available on this phone."
+                    unavailableReason = reason
+                    val hadPending = pendingUtterance != null
                     pendingUtterance = null
                     clearSpeakingState()
+                    if (hadPending) {
+                        onUnavailable(reason)
+                    }
                 }
             }
         }
@@ -82,17 +130,37 @@ class ReadAloudController(
             stop()
             return
         }
+        speakMessage(messageId, markdownContent, notifyIfBlank = true)
+    }
+
+    /**
+     * Starts reading [markdownContent] aloud for [messageId] without toggling off if called fresh.
+     * Returns `true` when playback was started or queued while TTS initializes; `false` if there
+     * is no speakable text or TTS is unavailable on the device.
+     */
+    fun speakMessage(
+        messageId: String,
+        markdownContent: String,
+        notifyIfBlank: Boolean = false,
+    ): Boolean {
         val cleanText = SpeechTextSanitizer.sanitizeForSpeech(markdownContent)
         if (cleanText.isBlank()) {
-            onUnavailable("There is no spoken text in this reply.")
-            return
+            if (notifyIfBlank) {
+                onUnavailable("There is no spoken text in this reply.")
+            }
+            return false
+        }
+        if (engineFailed) {
+            clearSpeakingState()
+            onUnavailable(unavailableReason ?: "Text-to-speech is not available on this phone.")
+            return false
         }
         if (!engineReady) {
             pendingUtterance = messageId to cleanText
             speakingMessageId = messageId
-            return
+            return true
         }
-        speakInternal(messageId, cleanText)
+        return speakInternal(messageId, cleanText)
     }
 
     fun stop() {
@@ -109,18 +177,18 @@ class ReadAloudController(
         engineReady = false
     }
 
-    private fun speakInternal(messageId: String, cleanText: String) {
+    private fun speakInternal(messageId: String, cleanText: String): Boolean {
         val tts = engine
         if (tts == null || !engineReady) {
             clearSpeakingState()
             onUnavailable("Text-to-speech is not available on this phone.")
-            return
+            return false
         }
         val maxLen = TextToSpeech.getMaxSpeechInputLength().coerceIn(500, 3_500)
         val chunks = SpeechTextSanitizer.splitIntoChunks(cleanText, maxChunkChars = maxLen)
         if (chunks.isEmpty()) {
             clearSpeakingState()
-            return
+            return false
         }
 
         speakingMessageId = messageId
@@ -133,9 +201,10 @@ class ReadAloudController(
             if (result == TextToSpeech.ERROR) {
                 clearSpeakingState()
                 onUnavailable("Could not start read-aloud on this device.")
-                return
+                return false
             }
         }
+        return true
     }
 
     private fun clearSpeakingState() {
@@ -147,13 +216,19 @@ class ReadAloudController(
 @Composable
 fun rememberReadAloudController(
     onUnavailable: (String) -> Unit,
+    onSpeechFinished: (String) -> Unit = {},
+    onSpeechError: (String) -> Unit = {},
 ): ReadAloudController {
     val context = LocalContext.current
     val latestErrorCallback by rememberUpdatedState(onUnavailable)
+    val latestFinishedCallback by rememberUpdatedState(onSpeechFinished)
+    val latestSpeechErrorCallback by rememberUpdatedState(onSpeechError)
     val controller = remember(context) {
         ReadAloudController(
             context = context,
             onUnavailable = { latestErrorCallback(it) },
+            onSpeechFinished = { latestFinishedCallback(it) },
+            onSpeechError = { latestSpeechErrorCallback(it) },
         )
     }
     DisposableEffect(controller) {

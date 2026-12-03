@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,10 +22,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,6 +79,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
@@ -82,6 +89,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.lanline.app.R
+import com.lanline.app.data.repository.ActiveStreamOverlay
 import com.lanline.app.domain.model.BuiltInThemes
 import com.lanline.app.domain.model.ChatFolder
 import com.lanline.app.domain.model.ChatSession
@@ -106,6 +114,7 @@ fun ChatDrawerContent(
     searchQuery: String = "",
     activeSessionId: String?,
     streamingSessionId: String? = null,
+    activeStreamsBySessionId: Map<String, ActiveStreamOverlay> = emptyMap(),
     notifyOnBackgroundComplete: Boolean = true,
     activeThemeName: String = "System Default",
     win98ThemeUnlocked: Boolean = false,
@@ -116,6 +125,7 @@ fun ChatDrawerContent(
     onNewChat: () -> Unit,
     onNewChatInFolder: (folderId: String) -> Unit = {},
     onSelectSession: (String) -> Unit,
+    onStopSessionStream: (String) -> Unit = {},
     onRenameSession: (sessionId: String, newTitle: String) -> Unit,
     onTogglePinSession: (sessionId: String) -> Unit = {},
     onMoveSessionToFolder: (sessionId: String, folderId: String?) -> Unit = { _, _ -> },
@@ -145,6 +155,7 @@ fun ChatDrawerContent(
             searchQuery = searchQuery,
             activeSessionId = activeSessionId,
             streamingSessionId = streamingSessionId,
+            activeStreamsBySessionId = activeStreamsBySessionId,
             notifyOnBackgroundComplete = notifyOnBackgroundComplete,
             activeThemeName = activeThemeName,
             win98ThemeUnlocked = win98ThemeUnlocked,
@@ -153,6 +164,7 @@ fun ChatDrawerContent(
             onNewChat = onNewChat,
             onNewChatInFolder = onNewChatInFolder,
             onSelectSession = onSelectSession,
+            onStopSessionStream = onStopSessionStream,
             onRenameSession = onRenameSession,
             onTogglePinSession = onTogglePinSession,
             onMoveSessionToFolder = onMoveSessionToFolder,
@@ -177,6 +189,7 @@ fun ChatDrawerBody(
     searchQuery: String = "",
     activeSessionId: String?,
     streamingSessionId: String? = null,
+    activeStreamsBySessionId: Map<String, ActiveStreamOverlay> = emptyMap(),
     notifyOnBackgroundComplete: Boolean = true,
     activeThemeName: String = "System Default",
     win98ThemeUnlocked: Boolean = false,
@@ -186,6 +199,7 @@ fun ChatDrawerBody(
     onNewChat: () -> Unit,
     onNewChatInFolder: (folderId: String) -> Unit = {},
     onSelectSession: (String) -> Unit,
+    onStopSessionStream: (String) -> Unit = {},
     onRenameSession: (sessionId: String, newTitle: String) -> Unit,
     onTogglePinSession: (sessionId: String) -> Unit = {},
     onMoveSessionToFolder: (sessionId: String, folderId: String?) -> Unit = { _, _ -> },
@@ -436,6 +450,15 @@ fun ChatDrawerBody(
 
         val isSearching = searchQuery.isNotBlank()
         val hasAnyContent = sessions.isNotEmpty() || (!isSearching && folders.isNotEmpty())
+        val activeStreamList = remember(activeStreamsBySessionId) {
+            activeStreamsBySessionId.values.toList()
+        }
+        val streamingIds = remember(activeStreamsBySessionId, streamingSessionId) {
+            buildSet {
+                addAll(activeStreamsBySessionId.keys)
+                if (!streamingSessionId.isNullOrBlank()) add(streamingSessionId)
+            }
+        }
 
         if (!hasAnyContent) {
             Text(
@@ -490,7 +513,8 @@ fun ChatDrawerBody(
                     SessionDrawerRow(
                         session = session,
                         isSelected = session.id == activeSessionId,
-                        isStreaming = session.id == streamingSessionId,
+                        isStreaming = session.id in streamingIds,
+                        streamingLabel = activeStreamsBySessionId[session.id]?.workingLabel,
                         folderTag = folder?.name,
                         folderColorHex = folder?.colorHex,
                         showPinBadge = session.isPinned,
@@ -513,6 +537,33 @@ fun ChatDrawerBody(
                     .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                // 0. Active Now Section (concurrent live streaming chats)
+                if (activeStreamList.isNotEmpty()) {
+                    item(key = "section_active_now") {
+                        DrawerSectionHeader(
+                            title = if (activeStreamList.size == 1) {
+                                "Active Now"
+                            } else {
+                                "Active Now (${activeStreamList.size})"
+                            },
+                        )
+                    }
+                    items(
+                        items = activeStreamList,
+                        key = { "active_stream_${it.sessionId}" },
+                    ) { overlay ->
+                        ActiveStreamQuickRow(
+                            overlay = overlay,
+                            isSelected = overlay.sessionId == activeSessionId,
+                            onSelect = { onSelectSession(overlay.sessionId) },
+                            onStop = { onStopSessionStream(overlay.sessionId) },
+                        )
+                    }
+                    item(key = "active_now_spacer") {
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
+
                 // 1. Pinned Section (Pinned Folders + Pinned Chats)
                 if (organized.hasPinnedSection) {
                     item(key = "section_pinned") {
@@ -554,7 +605,8 @@ fun ChatDrawerBody(
                                         SessionDrawerRow(
                                             session = session,
                                             isSelected = session.id == activeSessionId,
-                                            isStreaming = session.id == streamingSessionId,
+                                            isStreaming = session.id in streamingIds,
+                                            streamingLabel = activeStreamsBySessionId[session.id]?.workingLabel,
                                             showPinBadge = session.isPinned,
                                             onClick = { onSelectSession(session.id) },
                                             onTogglePinClick = { onTogglePinSession(session.id) },
@@ -580,7 +632,8 @@ fun ChatDrawerBody(
                         SessionDrawerRow(
                             session = session,
                             isSelected = session.id == activeSessionId,
-                            isStreaming = session.id == streamingSessionId,
+                            isStreaming = session.id in streamingIds,
+                            streamingLabel = activeStreamsBySessionId[session.id]?.workingLabel,
                             folderTag = folder?.name,
                             folderColorHex = folder?.colorHex,
                             showPinBadge = true,
@@ -638,7 +691,8 @@ fun ChatDrawerBody(
                                         SessionDrawerRow(
                                             session = session,
                                             isSelected = session.id == activeSessionId,
-                                            isStreaming = session.id == streamingSessionId,
+                                            isStreaming = session.id in streamingIds,
+                                            streamingLabel = activeStreamsBySessionId[session.id]?.workingLabel,
                                             showPinBadge = session.isPinned,
                                             onClick = { onSelectSession(session.id) },
                                             onTogglePinClick = { onTogglePinSession(session.id) },
@@ -673,7 +727,8 @@ fun ChatDrawerBody(
                         SessionDrawerRow(
                             session = session,
                             isSelected = session.id == activeSessionId,
-                            isStreaming = session.id == streamingSessionId,
+                            isStreaming = session.id in streamingIds,
+                            streamingLabel = activeStreamsBySessionId[session.id]?.workingLabel,
                             showPinBadge = false,
                             onClick = { onSelectSession(session.id) },
                             onTogglePinClick = { onTogglePinSession(session.id) },
@@ -1225,6 +1280,10 @@ private fun FolderEditorDialog(
                                             Modifier
                                         },
                                     )
+                                    .semantics {
+                                        contentDescription = "${option.label} folder color"
+                                        selected = isSelected
+                                    }
                                     .clickable { selectedHex = option.hex }
                                     .padding(4.dp),
                             ) {
@@ -1238,7 +1297,7 @@ private fun FolderEditorDialog(
                                     if (isSelected) {
                                         Icon(
                                             imageVector = Icons.Rounded.Check,
-                                            contentDescription = option.label,
+                                            contentDescription = null,
                                             modifier = Modifier.size(14.dp),
                                             tint = Color.White,
                                         )
@@ -1297,47 +1356,55 @@ private fun MoveChatToFolderDialog(
                         modifier = Modifier.padding(vertical = 4.dp),
                     )
                 } else {
-                    folders.forEach { folder ->
-                        val isCurrent = session.folderId == folder.id
-                        val accent = resolveFolderAccent(folder.colorHex)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (isCurrent) {
-                                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                                    } else {
-                                        Color.Transparent
-                                    },
-                                )
-                                .clickable { onSelectFolder(folder.id) }
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Folder,
-                                contentDescription = null,
-                                modifier = Modifier.size(19.dp),
-                                tint = accent,
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = folder.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (isCurrent) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        folders.forEach { folder ->
+                            val isCurrent = session.folderId == folder.id
+                            val accent = resolveFolderAccent(folder.colorHex)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (isCurrent) {
+                                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    .clickable { onSelectFolder(folder.id) }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = "Current folder",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(19.dp),
+                                    tint = accent,
                                 )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (isCurrent) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Current folder",
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1484,10 +1551,79 @@ private fun DrawerSearchField(
 }
 
 @Composable
+private fun ActiveStreamQuickRow(
+    overlay: ActiveStreamOverlay,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val themeStyle = LocalLanlineThemeStyle.current
+    val rowShape = themeStyle.shapeFor(14.dp)
+    val statusText = overlay.workingLabel?.takeIf { it.isNotBlank() } ?: "Replying\u2026"
+
+    Surface(
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        },
+        shape = rowShape,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .clickable(onClick = onSelect),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = overlay.sessionTitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${overlay.nodeName} \u00B7 $statusText",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(
+                onClick = onStop,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.StopCircle,
+                    contentDescription = "Stop ${overlay.sessionTitle}",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SessionDrawerRow(
     session: ChatSession,
     isSelected: Boolean,
     isStreaming: Boolean = false,
+    streamingLabel: String? = null,
     folderTag: String? = null,
     folderColorHex: String? = null,
     showPinBadge: Boolean = false,
@@ -1567,7 +1703,7 @@ private fun SessionDrawerRow(
                                 .background(MaterialTheme.colorScheme.primary),
                         )
                         Text(
-                            text = "Replying\u2026",
+                            text = streamingLabel?.takeIf { it.isNotBlank() } ?: "Replying\u2026",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary,
@@ -1848,6 +1984,80 @@ fun ChatDrawerWin98Preview() {
                 onOpenServerSettings = {},
                 onOpenThemes = {},
                 onToggleReplyAlerts = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "Drawer - Active Multi-Session (Dark)", showBackground = true, widthDp = 316, heightDp = 760)
+@Composable
+fun ChatDrawerActiveMultiSessionPreview() {
+    val sessions = listOf(
+        ChatSession(
+            id = "s1",
+            title = "Refactor Docker Compose stack",
+            nodeId = "n2",
+            nodeNameSnapshot = "Mac Mini Hermes",
+            modelName = "hermes-agent",
+            createdAt = 1L,
+            updatedAt = 5L,
+        ),
+        ChatSession(
+            id = "s2",
+            title = "Explain Tailscale DERP relays",
+            nodeId = "n1",
+            nodeNameSnapshot = "5090 Desktop",
+            modelName = "qwen2.5-32b-instruct",
+            createdAt = 1L,
+            updatedAt = 4L,
+        ),
+        ChatSession(
+            id = "s3",
+            title = "Weekend dinner ideas",
+            nodeId = "n1",
+            nodeNameSnapshot = "5090 Desktop",
+            modelName = "qwen2.5-32b-instruct",
+            createdAt = 1L,
+            updatedAt = 2L,
+        ),
+    )
+    val activeStreams = mapOf(
+        "s1" to ActiveStreamOverlay(
+            sessionId = "s1",
+            sessionTitle = "Refactor Docker Compose stack",
+            nodeName = "Mac Mini Hermes",
+            messageId = "m1",
+            content = "",
+            reasoningContent = "",
+            activityLog = emptyList(),
+            thinkingDurationMs = null,
+            workingLabel = "Using terminal\u2026",
+        ),
+        "s2" to ActiveStreamOverlay(
+            sessionId = "s2",
+            sessionTitle = "Explain Tailscale DERP relays",
+            nodeName = "5090 Desktop",
+            messageId = "m2",
+            content = "DERP servers act as encrypted fallback relays...",
+            reasoningContent = "",
+            activityLog = emptyList(),
+            thinkingDurationMs = null,
+            workingLabel = null,
+        ),
+    )
+    LanlineTheme(darkTheme = true) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            ChatDrawerBody(
+                sessions = sessions,
+                totalSessionCount = sessions.size,
+                activeSessionId = "s2",
+                activeStreamsBySessionId = activeStreams,
+                onNewChat = {},
+                onSelectSession = {},
+                onStopSessionStream = {},
+                onRenameSession = { _, _ -> },
+                onDeleteSession = {},
+                onOpenServerSettings = {},
             )
         }
     }

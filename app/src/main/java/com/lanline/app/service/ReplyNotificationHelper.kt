@@ -30,6 +30,16 @@ object ReplyNotificationFormatter {
         return clip(label, MAX_TITLE_CHARS)
     }
 
+    fun formatMultiOngoingTitle(
+        activeCount: Int,
+        singleSessionTitle: String,
+        singleNodeName: String,
+    ): String = if (activeCount <= 1) {
+        formatOngoingTitle(singleSessionTitle, singleNodeName)
+    } else {
+        "$activeCount chats replying"
+    }
+
     fun formatOngoingBody(
         workingLabel: String?,
         nodeName: String,
@@ -42,6 +52,27 @@ object ReplyNotificationFormatter {
             else -> "Generating reply\u2026"
         }
         return "$cleanNode \u00B7 $status"
+    }
+
+    fun formatMultiOngoingBody(
+        activeCount: Int,
+        activeNodeNames: List<String>,
+        singleWorkingLabel: String?,
+        singleNodeName: String,
+        singleContentChars: Int,
+    ): String {
+        if (activeCount <= 1) {
+            return formatOngoingBody(singleWorkingLabel, singleNodeName, singleContentChars)
+        }
+        val distinctNodes = activeNodeNames
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return if (distinctNodes.isNotEmpty()) {
+            clip(distinctNodes.joinToString(" \u00B7 "), MAX_PREVIEW_CHARS)
+        } else {
+            "Generating replies in background\u2026"
+        }
     }
 
     fun formatCompletedTitle(sessionTitle: String, isError: Boolean): String {
@@ -146,14 +177,27 @@ class ReplyNotificationHelper(context: Context) {
         nodeName: String,
         workingLabel: String?,
         contentChars: Int,
+        activeStreamCount: Int = 1,
+        activeNodeNames: List<String> = emptyList(),
     ): Notification {
         ensureChannels()
 
-        val title = ReplyNotificationFormatter.formatOngoingTitle(sessionTitle, nodeName)
-        val body = ReplyNotificationFormatter.formatOngoingBody(workingLabel, nodeName, contentChars)
+        val title = ReplyNotificationFormatter.formatMultiOngoingTitle(
+            activeCount = activeStreamCount,
+            singleSessionTitle = sessionTitle,
+            singleNodeName = nodeName,
+        )
+        val body = ReplyNotificationFormatter.formatMultiOngoingBody(
+            activeCount = activeStreamCount,
+            activeNodeNames = activeNodeNames,
+            singleWorkingLabel = workingLabel,
+            singleNodeName = nodeName,
+            singleContentChars = contentChars,
+        )
 
         val openIntent = buildOpenChatPendingIntent(sessionId)
         val stopIntent = buildStopStreamPendingIntent()
+        val stopActionLabel = if (activeStreamCount > 1) "Stop All" else "Stop"
 
         return NotificationCompat.Builder(appContext, CHANNEL_STREAMING_ID)
             .setSmallIcon(R.drawable.ic_stat_lanline)
@@ -168,7 +212,7 @@ class ReplyNotificationHelper(context: Context) {
             .setContentIntent(openIntent)
             .addAction(
                 0,
-                "Stop",
+                stopActionLabel,
                 stopIntent,
             )
             .build()
@@ -180,6 +224,8 @@ class ReplyNotificationHelper(context: Context) {
         nodeName: String,
         workingLabel: String?,
         contentChars: Int,
+        activeStreamCount: Int = 1,
+        activeNodeNames: List<String> = emptyList(),
     ) {
         if (!hasPostNotificationPermission()) return
         runCatching {
@@ -189,6 +235,8 @@ class ReplyNotificationHelper(context: Context) {
                 nodeName = nodeName,
                 workingLabel = workingLabel,
                 contentChars = contentChars,
+                activeStreamCount = activeStreamCount,
+                activeNodeNames = activeNodeNames,
             )
             notificationManager.notify(NOTIFICATION_ID_STREAMING, notification)
         }

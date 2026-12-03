@@ -30,14 +30,18 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,6 +79,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.lanline.app.domain.model.ActiveRoute
 import com.lanline.app.domain.model.GenerationSettings
 import com.lanline.app.domain.model.RoutingMode
+import com.lanline.app.domain.model.ServerPreset
+import com.lanline.app.domain.model.ServerPresets
 import com.lanline.app.domain.model.TailscalePeer
 import com.lanline.app.ui.theme.LanlineTheme
 import java.util.Locale
@@ -97,6 +103,9 @@ fun NodeEditorDialog(
     onToggleDefaultTemperature: (Boolean) -> Unit = {},
     onDefaultTemperatureChange: (Double) -> Unit = {},
     onDefaultMaxTokensChange: (String) -> Unit = {},
+    onWakeMacAddressChange: (String) -> Unit = {},
+    onWakeWebhookUrlChange: (String) -> Unit = {},
+    onApplyPreset: (ServerPreset) -> Unit = {},
     onOpenPeerPicker: () -> Unit,
     onDismissPeerPicker: () -> Unit,
     onRefreshPeers: () -> Unit,
@@ -105,8 +114,17 @@ fun NodeEditorDialog(
     onSave: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var showDiscardConfirm by remember(state.editingNodeId) { mutableStateOf(false) }
+    val requestDismiss = {
+        if (state.hasUnsavedChanges && !state.isSaving) {
+            showDiscardConfirm = true
+        } else {
+            onDismiss()
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = requestDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         NodeEditorDialogContent(
@@ -122,14 +140,45 @@ fun NodeEditorDialog(
             onToggleDefaultTemperature = onToggleDefaultTemperature,
             onDefaultTemperatureChange = onDefaultTemperatureChange,
             onDefaultMaxTokensChange = onDefaultMaxTokensChange,
+            onWakeMacAddressChange = onWakeMacAddressChange,
+            onWakeWebhookUrlChange = onWakeWebhookUrlChange,
+            onApplyPreset = onApplyPreset,
             onOpenPeerPicker = onOpenPeerPicker,
             onTestConnection = onTestConnection,
             onSave = onSave,
-            onDismiss = onDismiss,
+            onDismiss = requestDismiss,
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
                 .padding(horizontal = 20.dp, vertical = 24.dp),
+        )
+    }
+
+    if (showDiscardConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirm = false },
+            title = { Text("Discard unsaved changes?") },
+            text = {
+                Text("Your edits to this server haven't been saved yet.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardConfirm = false
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("Discard")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirm = false }) {
+                    Text("Keep Editing")
+                }
+            },
         )
     }
 
@@ -160,6 +209,9 @@ fun NodeEditorDialogContent(
     onToggleDefaultTemperature: (Boolean) -> Unit = {},
     onDefaultTemperatureChange: (Double) -> Unit = {},
     onDefaultMaxTokensChange: (String) -> Unit = {},
+    onWakeMacAddressChange: (String) -> Unit = {},
+    onWakeWebhookUrlChange: (String) -> Unit = {},
+    onApplyPreset: (ServerPreset) -> Unit = {},
     onOpenPeerPicker: () -> Unit,
     onTestConnection: () -> Unit,
     onSave: () -> Unit,
@@ -169,6 +221,9 @@ fun NodeEditorDialogContent(
     var apiKeyVisible by remember { mutableStateOf(false) }
     var tuningExpanded by remember(state.editingNodeId) {
         mutableStateOf(state.hasAnyDefaultTuning)
+    }
+    var wakeExpanded by remember(state.editingNodeId) {
+        mutableStateOf(state.hasAnyWakeConfig)
     }
     val scrollState = rememberScrollState()
 
@@ -203,6 +258,43 @@ fun NodeEditorDialogContent(
                     .padding(horizontal = 22.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+
+            // One-tap Local & Cloud Gateway presets (shown when adding a new server)
+            if (!state.isEditing) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Quick Presets (Local & Cloud)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ServerPresets.all.forEach { preset ->
+                            FilterChip(
+                                selected = state.selectedPresetId == preset.id,
+                                onClick = { onApplyPreset(preset) },
+                                label = {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    state.presetHint?.let { hint ->
+                        Text(
+                            text = hint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                }
+            }
 
             // Quick Tailnet Peer Picker shortcut when Tailscale is connected
             if (isTailscaleConnected) {
@@ -276,21 +368,24 @@ fun NodeEditorDialogContent(
                 }
             }
 
-            // Home Wi-Fi Address (Optional — auto-used at home when paired with Tailscale)
+            val isDirectCloudUrl = state.tailscaleUrlInput.isBlank() &&
+                state.localWifiUrlInput.trim().startsWith("https://", ignoreCase = true)
+
+            // Home Wi-Fi / Direct Address (Optional — auto-used at home when paired with Tailscale)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 OutlinedTextField(
                     value = state.localWifiUrlInput,
                     onValueChange = onLocalWifiUrlChange,
                     label = {
                         Text(
-                            if (state.tailscaleUrlInput.isNotBlank()) {
-                                "Home Wi-Fi Address (Optional)"
-                            } else {
-                                "Home Wi-Fi Address"
+                            when {
+                                isDirectCloudUrl -> "Direct / Cloud API URL"
+                                state.tailscaleUrlInput.isNotBlank() -> "Home Wi-Fi Address (Optional)"
+                                else -> "Home Wi-Fi / Direct Address"
                             },
                         )
                     },
-                    placeholder = { Text("192.168.1.50:1234 or 192.168.1.60:8642") },
+                    placeholder = { Text("192.168.1.50:1234 or https://openrouter.ai/api/v1") },
                     singleLine = true,
                     isError = state.wifiUrlValidationError != null,
                     keyboardOptions = KeyboardOptions(
@@ -310,7 +405,11 @@ fun NodeEditorDialogContent(
                     )
                 } else if (state.normalizedWifiPreview.isNotEmpty()) {
                     Text(
-                        text = "Home Wi-Fi: ${state.normalizedWifiPreview}",
+                        text = if (isDirectCloudUrl) {
+                            "Direct: ${state.normalizedWifiPreview}"
+                        } else {
+                            "Home Wi-Fi: ${state.normalizedWifiPreview}"
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = FontFamily.Monospace,
                         ),
@@ -319,7 +418,7 @@ fun NodeEditorDialogContent(
                     )
                 } else {
                     Text(
-                        text = "Add your home LAN IP to default to fast direct Wi-Fi in the house and auto-switch to Tailscale outside.",
+                        text = "Optional home LAN IP for direct Wi-Fi when Tailscale is off, or when Prefer Home Wi-Fi is enabled in Server Nodes.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -337,7 +436,7 @@ fun NodeEditorDialogContent(
 
                 val modes = listOf(
                     RoutingMode.AUTO to "Auto",
-                    RoutingMode.DIRECT_LAN to "Wi-Fi",
+                    RoutingMode.DIRECT_LAN to if (isDirectCloudUrl) "Direct" else "Wi-Fi",
                     RoutingMode.TAILSCALE to "Tailscale",
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -362,7 +461,7 @@ fun NodeEditorDialogContent(
                 val routeHelperText = when (state.routingMode) {
                     RoutingMode.AUTO -> when {
                         state.isDualPaired ->
-                            "Smart Auto: uses Home Wi-Fi in the same house and automatically switches to Tailscale outside."
+                            "Smart Auto: uses encrypted Tailscale while connected, or direct Home Wi-Fi when Tailscale is off (enable Prefer Home Wi-Fi in Server Nodes to use Wi-Fi first)."
 
                         !state.hasAnyAddress ->
                             "Enter a Tailscale address, a Home Wi-Fi address, or pair both for automatic switching."
@@ -370,12 +469,18 @@ fun NodeEditorDialogContent(
                         state.willUseTailscale ->
                             "Tailscale-only: will always route through LANline's embedded Tailscale tunnel."
 
+                        isDirectCloudUrl ->
+                            "Direct HTTPS: connects over Wi-Fi or mobile data without Tailscale."
+
                         else ->
                             "Wi-Fi-only: will connect directly over local Wi-Fi. Add a Tailscale address above for remote access."
                     }
 
-                    RoutingMode.DIRECT_LAN ->
+                    RoutingMode.DIRECT_LAN -> if (isDirectCloudUrl) {
+                        "Connects directly over Wi-Fi or mobile data without Tailscale."
+                    } else {
                         "Always connects directly over your local Home Wi-Fi without Tailscale."
+                    }
 
                     RoutingMode.TAILSCALE ->
                         "Always routes through LANline's embedded Tailscale tunnel (even while at home on Wi-Fi)."
@@ -395,14 +500,23 @@ fun NodeEditorDialogContent(
                     onValueChange = onApiKeyChange,
                     label = {
                         Text(
-                            if (state.hasExistingApiKey && !state.clearExistingApiKey) {
-                                "API Key (Saved — leave blank to keep)"
-                            } else {
-                                "API Key (Optional)"
+                            when {
+                                state.hasExistingApiKey && !state.clearExistingApiKey ->
+                                    "API Key (Saved — leave blank to keep)"
+                                isDirectCloudUrl -> "API Key"
+                                else -> "API Key (Optional)"
                             },
                         )
                     },
-                    placeholder = { Text("Required for Hermes on LAN; optional for LM Studio") },
+                    placeholder = {
+                        Text(
+                            if (isDirectCloudUrl) {
+                                "Paste your provider API key (e.g. sk-…)"
+                            } else {
+                                "Required for Hermes on LAN; optional for LM Studio"
+                            },
+                        )
+                    },
                     singleLine = true,
                     visualTransformation = if (apiKeyVisible) {
                         VisualTransformation.None
@@ -579,6 +693,106 @@ fun NodeEditorDialogContent(
                                     { Text(err) }
                                 },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Collapsible optional Wake-on-LAN & Remote Wake Webhook section
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { wakeExpanded = !wakeExpanded }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Wake Server (Optional)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = if (state.hasAnyWakeConfig) {
+                                    "Wake-on-LAN / webhook configured"
+                                } else {
+                                    "Wake a sleeping PC from LANline before chatting"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (wakeExpanded) {
+                                Icons.Rounded.KeyboardArrowUp
+                            } else {
+                                Icons.Rounded.KeyboardArrowDown
+                            },
+                            contentDescription = if (wakeExpanded) "Collapse wake settings" else "Expand wake settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    AnimatedVisibility(visible = wakeExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = state.wakeMacAddressInput,
+                                onValueChange = onWakeMacAddressChange,
+                                label = { Text("MAC Address (Home Wi-Fi)") },
+                                placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                                singleLine = true,
+                                isError = state.wakeMacValidationError != null,
+                                supportingText = {
+                                    Text(
+                                        state.wakeMacValidationError
+                                            ?: "Wakes a sleeping PC on your Home Wi-Fi using Wake-on-LAN.",
+                                    )
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.Characters,
+                                    autoCorrectEnabled = false,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            OutlinedTextField(
+                                value = state.wakeWebhookUrlInput,
+                                onValueChange = onWakeWebhookUrlChange,
+                                label = { Text("Remote Wake Webhook URL (Optional)") },
+                                placeholder = { Text("http://pi.ts.net:9000/wake") },
+                                singleLine = true,
+                                isError = state.wakeWebhookValidationError != null,
+                                supportingText = {
+                                    Text(
+                                        state.wakeWebhookValidationError
+                                            ?: "Optional: wakes this PC over Tailscale via a Raspberry Pi, NAS, or Home Assistant webhook (sends HTTP POST).",
+                                    )
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    autoCorrectEnabled = false,
+                                ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1183,6 +1397,32 @@ fun NodeEditorDialogPreview() {
             onRoutingModeChange = {},
             onApiKeyChange = {},
             onToggleClearExistingApiKey = {},
+            onOpenPeerPicker = {},
+            onTestConnection = {},
+            onSave = {},
+            onDismiss = {},
+            modifier = Modifier.padding(16.dp),
+        )
+    }
+}
+
+@Preview(name = "Node Editor - Quick Presets (Dark)", showBackground = true, widthDp = 390, heightDp = 780)
+@Composable
+fun NodeEditorPresetsPreview() {
+    LanlineTheme(darkTheme = true) {
+        NodeEditorDialogContent(
+            state = NodesViewModel.applyPresetToState(
+                current = NodeEditorState(),
+                preset = ServerPresets.all.first { it.id == "openrouter" },
+            ),
+            isTailscaleConnected = true,
+            onNameChange = {},
+            onTailscaleUrlChange = {},
+            onLocalWifiUrlChange = {},
+            onRoutingModeChange = {},
+            onApiKeyChange = {},
+            onToggleClearExistingApiKey = {},
+            onApplyPreset = {},
             onOpenPeerPicker = {},
             onTestConnection = {},
             onSave = {},

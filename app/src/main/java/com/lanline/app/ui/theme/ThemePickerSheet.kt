@@ -37,7 +37,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -50,6 +49,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -600,6 +600,7 @@ fun ThemePickerSheetContent(
         }
 
         // User-Installed Custom Themes (when unlocked)
+        var themePendingDelete by remember { mutableStateOf<LanlineThemePack?>(null) }
         if (customThemesUnlocked && customThemes.isNotEmpty()) {
             Text(
                 text = "Your Custom Themes (${customThemes.size})",
@@ -616,23 +617,47 @@ fun ThemePickerSheetContent(
                     onEdit = { onEditCustomTheme(pack) },
                     onDuplicate = null,
                     onShare = { onShareTheme(pack) },
-                    onDelete = { onDeleteCustomTheme(pack.id) },
+                    onDelete = { themePendingDelete = pack },
                 )
             }
         }
 
-        // Locked State: Play Store Supporter Theme Pack card OR low-key OSS info card
-        if (!customThemesUnlocked) {
-            if (entitlement.distribution == ThemePackDistribution.PLAY) {
-                PlayThemePackSupporterCard(
-                    entitlement = entitlement,
-                    cardRadius = cardRadius,
-                    onPurchaseClick = onPurchaseThemePack,
-                    onRestoreClick = onRestoreThemePack,
-                )
-            } else {
-                OssThemePackInfoCard(cardRadius = cardRadius)
-            }
+        themePendingDelete?.let { target ->
+            AlertDialog(
+                onDismissRequest = { themePendingDelete = null },
+                title = { Text("Delete \"${target.name}\"?") },
+                text = {
+                    Text("This permanently removes this custom theme from your phone.")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            onDeleteCustomTheme(target.id)
+                            themePendingDelete = null
+                        },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { themePendingDelete = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        // Locked State: Play Store Supporter Theme Pack card (OSS is unlocked out of the box)
+        if (!customThemesUnlocked && entitlement.distribution == ThemePackDistribution.PLAY) {
+            PlayThemePackSupporterCard(
+                entitlement = entitlement,
+                cardRadius = cardRadius,
+                onPurchaseClick = onPurchaseThemePack,
+                onRestoreClick = onRestoreThemePack,
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -694,7 +719,7 @@ private fun PlayThemePackSupporterCard(
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "${entitlement.displayPrice} \u00B7 One-time",
+                                text = entitlement.priceBadgeLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 maxLines = 1,
@@ -740,7 +765,7 @@ private fun PlayThemePackSupporterCard(
                         Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Unlock \u2014 ${entitlement.displayPrice}",
+                            text = entitlement.unlockButtonLabel,
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                         )
@@ -756,77 +781,6 @@ private fun PlayThemePackSupporterCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Restore", style = MaterialTheme.typography.labelMedium)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OssThemePackInfoCard(
-    cardRadius: androidx.compose.ui.unit.Dp,
-) {
-    val style = LocalLanlineThemeStyle.current
-    val castleResolved = remember { ThemePackCodec.resolveColors(BuiltInThemes.CastleKeep) }
-
-    Surface(
-        shape = RoundedCornerShape(cardRadius),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier
-            .fillMaxWidth()
-            .lanlinePanelChrome(style, MaterialTheme.colorScheme.outlineVariant, defaultRadius = 14.dp),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ThemeMiniSwatch(
-                    topBarStart = Color(castleResolved.topBarStart.toInt()),
-                    topBarEnd = Color(castleResolved.topBarEnd.toInt()),
-                    canvas = Color(castleResolved.chatCanvas.toInt()),
-                    bubble = Color(castleResolved.userBubble.toInt()),
-                    accent = Color(castleResolved.primary.toInt()),
-                    chromeStyle = BuiltInThemes.CastleKeep.chromeStyle,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Custom Themes (Supporter Pack)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "Open-source GitHub edition",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            Text(
-                text = "Every core LANline feature — plus the hidden retro Easter Egg — is 100% free and open source. Custom Themes, Castle Keep & Theme Studio are offered as a small thank-you pack on Google Play.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Code,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "DIY builder? Compile with -PunlockThemes=true from GitHub.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
@@ -1147,11 +1101,20 @@ private fun PasteThemeJsonDialog(
                     )
                     previewParse?.fold(
                         onSuccess = { pack ->
-                            Text(
-                                text = "Ready to install: \"${pack.name}\" (${pack.chromeStyle.displayName}, ${pack.fontStyle.displayName})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary,
-                            )
+                            val resolved = remember(pack) { ThemePackCodec.resolveColors(pack) }
+                            val previewStyle = remember(pack) { LanlineThemeEngine.buildStyle(pack).second }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Ready to install: \"${pack.name}\" (${pack.chromeStyle.displayName}, ${pack.fontStyle.displayName})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                                ThemeStudioLivePreview(
+                                    pack = pack,
+                                    resolved = resolved,
+                                    style = previewStyle,
+                                )
+                            }
                         },
                         onFailure = { err ->
                             Text(
@@ -1216,18 +1179,33 @@ private fun ThemeStudioDialog(
         mutableFloatStateOf((initialPack?.cornerRadiusDp ?: 8).toFloat())
     }
 
-    var bgHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.background)) }
-    var topBarHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.topBarStart)) }
-    var primaryHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.primary)) }
+    val initialBgHex = remember(initialPack) { ThemePackCodec.formatHexColor(seedResolved.background) }
+    val initialTopBarHex = remember(initialPack) { ThemePackCodec.formatHexColor(seedResolved.topBarStart) }
+    val initialPrimaryHex = remember(initialPack) { ThemePackCodec.formatHexColor(seedResolved.primary) }
+    val initialOnSurfaceHex = remember(initialPack) { ThemePackCodec.formatHexColor(seedResolved.onSurface) }
+
+    var bgHex by remember(initialPack) { mutableStateOf(initialBgHex) }
+    var topBarHex by remember(initialPack) { mutableStateOf(initialTopBarHex) }
+    var primaryHex by remember(initialPack) { mutableStateOf(initialPrimaryHex) }
+    var onSurfaceHex by remember(initialPack) { mutableStateOf(initialOnSurfaceHex) }
     var bubbleHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.userBubble)) }
     var canvasHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.chatCanvas)) }
     var codeHex by remember(initialPack) { mutableStateOf(ThemePackCodec.formatHexColor(seedResolved.codeBlockBackground)) }
 
     val draftPack = remember(
         initialPack, name, description, isDark, chromeStyle, fontStyle, cornerSlider,
-        bgHex, topBarHex, primaryHex, bubbleHex, canvasHex, codeHex,
+        bgHex, topBarHex, primaryHex, onSurfaceHex, bubbleHex, canvasHex, codeHex,
     ) {
         val baseColors = initialPack?.colors ?: LanlineThemeColors()
+        val validBg = bgHex.takeIf { ThemePackCodec.parseHexColor(it) != null }
+        val validTopBar = topBarHex.takeIf { ThemePackCodec.parseHexColor(it) != null }
+        val validPrimary = primaryHex.takeIf { ThemePackCodec.parseHexColor(it) != null }
+        val validOnSurface = onSurfaceHex.takeIf { ThemePackCodec.parseHexColor(it) != null }
+        val bgChanged = bgHex != initialBgHex
+        val topBarChanged = topBarHex != initialTopBarHex
+        val primaryChanged = primaryHex != initialPrimaryHex
+        val onSurfaceChanged = onSurfaceHex != initialOnSurfaceHex
+
         LanlineThemePack(
             id = initialPack?.id.orEmpty(),
             name = name.ifBlank { "Custom Theme" },
@@ -1238,15 +1216,17 @@ private fun ThemeStudioDialog(
             fontStyle = fontStyle,
             cornerRadiusDp = cornerSlider.roundToInt().coerceIn(0, 28),
             colors = baseColors.copy(
-                background = bgHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                surface = bgHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                topBarStart = topBarHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                topBarEnd = bgHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                primary = primaryHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                accentTrim = primaryHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
+                background = validBg,
+                surface = if (bgChanged || baseColors.surface == null) validBg else baseColors.surface,
+                topBarStart = validTopBar,
+                topBarEnd = if (topBarChanged || baseColors.topBarEnd == null) validBg else baseColors.topBarEnd,
+                primary = validPrimary,
+                accentTrim = if (primaryChanged || baseColors.accentTrim == null) validPrimary else baseColors.accentTrim,
+                onSurface = if (onSurfaceChanged) validOnSurface else baseColors.onSurface,
+                onSurfaceVariant = if (onSurfaceChanged) null else baseColors.onSurfaceVariant,
                 userBubble = bubbleHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
                 chatCanvas = canvasHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
-                welcomeBackdrop = bgHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
+                welcomeBackdrop = if (bgChanged || baseColors.welcomeBackdrop == null) validBg else baseColors.welcomeBackdrop,
                 codeBlockBackground = codeHex.takeIf { ThemePackCodec.parseHexColor(it) != null },
             ),
         )
@@ -1420,6 +1400,12 @@ private fun ThemeStudioDialog(
                         value = primaryHex,
                         onValueChange = { primaryHex = it },
                         presets = listOf("#D9A84E", "#00FF88", "#A8C7FA", "#FF6B9D", "#F97316", "#008080"),
+                    )
+                    ColorSwatchPickerRow(
+                        label = "Text Color",
+                        value = onSurfaceHex,
+                        onValueChange = { onSurfaceHex = it },
+                        presets = listOf("#F2E5C9", "#FFFFFF", "#E2E8F0", "#00FF88", "#141414", "#2B2118"),
                     )
                     ColorSwatchPickerRow(
                         label = "Chat Canvas",
@@ -1729,7 +1715,7 @@ fun ThemePickerSheetPlayLockedPreview() {
     }
 }
 
-@Preview(name = "Themes Sheet - OSS Default", showBackground = true, widthDp = 390, heightDp = 660)
+@Preview(name = "Themes Sheet - OSS Default (Unlocked)", showBackground = true, widthDp = 390, heightDp = 760)
 @Composable
 fun ThemePickerSheetOssDefaultPreview() {
     LanlineTheme(darkTheme = true) {
@@ -1742,7 +1728,7 @@ fun ThemePickerSheetOssDefaultPreview() {
                 customThemes = emptyList(),
                 entitlement = ThemePackEntitlementState(
                     distribution = ThemePackDistribution.OSS,
-                    isUnlocked = false,
+                    isUnlocked = true,
                 ),
                 onSelectTheme = {},
                 onToggleDynamicColor = {},

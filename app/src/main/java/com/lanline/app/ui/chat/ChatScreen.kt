@@ -2,10 +2,13 @@ package com.lanline.app.ui.chat
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.speech.RecognizerIntent
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +56,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
+import androidx.compose.material.icons.automirrored.rounded.ScheduleSend
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -65,11 +69,15 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -84,6 +92,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -126,8 +135,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanline.app.AssistLaunchRequest
 import com.lanline.app.OpenSessionRequest
 import com.lanline.app.R
+import com.lanline.app.data.network.NodeWakeProgress
+import com.lanline.app.data.network.WakePhase
+import com.lanline.app.data.repository.ActiveStreamOverlay
 import com.lanline.app.domain.model.AttachmentType
 import com.lanline.app.domain.model.BuiltInThemes
 import com.lanline.app.domain.model.ChatAttachment
@@ -139,11 +152,18 @@ import com.lanline.app.domain.model.MessageStatus
 import com.lanline.app.domain.model.NodeHealth
 import com.lanline.app.domain.model.NodeReachability
 import com.lanline.app.domain.model.PromptShortcut
+import com.lanline.app.domain.model.QueuedFollowUp
 import com.lanline.app.domain.model.ResolvedGenerationSettings
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.model.ThemePackCodec
+import com.lanline.app.domain.util.AssistLaunchAction
+import com.lanline.app.domain.util.AssistLaunchPolicy
+import com.lanline.app.domain.util.HandsFreePhase
+import com.lanline.app.domain.util.HandsFreeVoiceReducer
+import com.lanline.app.domain.util.HandsFreeVoiceState
 import com.lanline.app.domain.util.IncomingShareParser
 import com.lanline.app.domain.util.IncomingSharePayload
+import com.lanline.app.domain.util.ReplyStatsFormatter
 import com.lanline.app.ui.theme.LocalLanlineThemeStyle
 import com.lanline.app.ui.theme.LanlineTheme
 import com.lanline.app.ui.theme.NodeStatusDot
@@ -163,6 +183,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private data class HandsFreeMicRequest(
+    val token: Long,
+    val delayMs: Long,
+)
+
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
@@ -170,6 +201,8 @@ fun ChatScreen(
     onConsumeIncomingShare: (String) -> Unit = {},
     openSessionRequest: OpenSessionRequest? = null,
     onConsumeOpenSessionRequest: (String) -> Unit = {},
+    assistLaunchRequest: AssistLaunchRequest? = null,
+    onConsumeAssistLaunchRequest: (String) -> Unit = {},
     onNavigateToNodes: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -193,29 +226,62 @@ fun ChatScreen(
     var hasNotificationPermission by remember { mutableStateOf(checkNotificationPermission()) }
     var notificationRequestFromToggle by remember { mutableStateOf(false) }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasNotificationPermission = checkNotificationPermission()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    var showNodePicker by rememberSaveable { mutableStateOf(false) }
+    var showTuningSheet by rememberSaveable { mutableStateOf(false) }
+    var showAttachmentSheet by rememberSaveable { mutableStateOf(false) }
+    var showPromptShortcutsSheet by rememberSaveable { mutableStateOf(false) }
+    var showThemesSheet by rememberSaveable { mutableStateOf(false) }
+    var exportTarget by remember { mutableStateOf<ExportChatTarget?>(null) }
+    var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftOwnerSessionId by rememberSaveable { mutableStateOf(uiState.activeSessionId) }
+    var promptDraft by rememberSaveable { mutableStateOf(viewModel.getDraft(uiState.activeSessionId)) }
+
+    var handsFreeState by remember { mutableStateOf(HandsFreeVoiceState()) }
+    var handsFreeMicRequest by remember { mutableStateOf<HandsFreeMicRequest?>(null) }
+    var handsFreeMicTokenCounter by remember { mutableStateOf(0L) }
+    var pendingHandsFreeAfterAudioPermission by remember { mutableStateOf(false) }
+    var handsFreeTurnBaselineAssistantId by remember { mutableStateOf<String?>(null) }
+    var handsFreeSawStreamStart by remember { mutableStateOf(false) }
+    var previousSessionIdForHandsFree by remember { mutableStateOf(uiState.activeSessionId) }
+
+    fun scheduleHandsFreeMic(delayMs: Long) {
+        handsFreeMicTokenCounter += 1L
+        handsFreeMicRequest = HandsFreeMicRequest(
+            token = handsFreeMicTokenCounter,
+            delayMs = delayMs,
+        )
     }
 
-    var showNodePicker by remember { mutableStateOf(false) }
-    var showTuningSheet by remember { mutableStateOf(false) }
-    var showAttachmentSheet by remember { mutableStateOf(false) }
-    var showPromptShortcutsSheet by remember { mutableStateOf(false) }
-    var showThemesSheet by remember { mutableStateOf(false) }
-    var exportTarget by remember { mutableStateOf<ExportChatTarget?>(null) }
-    var pendingSaveMarkdown by remember { mutableStateOf<String?>(null) }
-    var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
-    var pendingCameraCapture by remember { mutableStateOf<Pair<Uri, File>?>(null) }
-    var promptDraft by rememberSaveable { mutableStateOf("") }
+    fun updatePromptDraft(text: String) {
+        promptDraft = text
+        viewModel.saveDraft(draftOwnerSessionId, text)
+    }
 
     val readAloud = rememberReadAloudController(
-        onUnavailable = viewModel::showNotice,
+        onUnavailable = { reason ->
+            if (handsFreeState.isActive) {
+                handsFreeMicRequest = null
+                handsFreeState = HandsFreeVoiceReducer.onPause(handsFreeState, detail = reason)
+            }
+            viewModel.showNotice(reason)
+        },
+        onSpeechFinished = { finishedMsgId ->
+            if (handsFreeState.phase == HandsFreePhase.SPEAKING) {
+                val next = HandsFreeVoiceReducer.onSpeechFinished(handsFreeState, finishedMsgId)
+                handsFreeState = next
+                if (next.phase == HandsFreePhase.LISTENING) {
+                    scheduleHandsFreeMic(HandsFreeVoiceReducer.ECHO_AVOIDANCE_DELAY_MS)
+                }
+            }
+        },
+        onSpeechError = { reason ->
+            if (handsFreeState.phase == HandsFreePhase.SPEAKING) {
+                handsFreeMicRequest = null
+                handsFreeState = HandsFreeVoiceReducer.onPause(handsFreeState, detail = reason)
+            }
+        },
     )
 
     val systemVoiceLauncher = rememberLauncherForActivityResult(
@@ -227,7 +293,7 @@ fun ChatScreen(
                 ?.firstOrNull()
                 .orEmpty()
             if (spoken.isNotBlank()) {
-                promptDraft = VoiceDictationController.mergeSpokenText(promptDraft, spoken)
+                updatePromptDraft(VoiceDictationController.mergeSpokenText(promptDraft, spoken))
             }
         }
     }
@@ -237,23 +303,6 @@ fun ChatScreen(
         val launched = runCatching { systemVoiceLauncher.launch(intent) }.isSuccess
         if (!launched) {
             viewModel.showNotice("No speech recognition service is installed on this phone.")
-        }
-    }
-
-    val voiceDictation = rememberVoiceDictationController(
-        onLiveDraftUpdate = { promptDraft = it },
-        onFinalDraftUpdate = { promptDraft = it },
-        onFallbackToSystemDialog = ::launchSystemVoiceFallback,
-        onErrorMessage = viewModel::showNotice,
-    )
-
-    val audioPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            voiceDictation.startInline(promptDraft)
-        } else {
-            viewModel.showNotice("Microphone permission was denied. Enable it in Android Settings to use voice input.")
         }
     }
 
@@ -301,6 +350,245 @@ fun ChatScreen(
         }
     }
 
+    val voiceDictation = rememberVoiceDictationController(
+        onLiveDraftUpdate = { spoken ->
+            if (handsFreeState.isActive) {
+                handsFreeState = HandsFreeVoiceReducer.onPartialTranscript(handsFreeState, spoken)
+            } else {
+                updatePromptDraft(spoken)
+            }
+        },
+        onFinalDraftUpdate = { spoken ->
+            if (handsFreeState.isActive) {
+                val cleanSpoken = spoken.trim()
+                if (cleanSpoken.isEmpty()) {
+                    val outcome = HandsFreeVoiceReducer.onNoMatchTimeout(handsFreeState)
+                    handsFreeState = outcome.nextState
+                    if (outcome.shouldAutoRetryListening) {
+                        scheduleHandsFreeMic(HandsFreeVoiceReducer.SILENCE_RETRY_DELAY_MS)
+                    }
+                } else {
+                    val baselineId = uiState.messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
+                    if (viewModel.sendMessage(cleanSpoken)) {
+                        handsFreeTurnBaselineAssistantId = baselineId
+                        handsFreeSawStreamStart = false
+                        handsFreeState = HandsFreeVoiceReducer.onFinalSpeechSubmitted(handsFreeState, cleanSpoken)
+                        maybePromptNotificationPermissionOnce()
+                    } else {
+                        handsFreeState = HandsFreeVoiceReducer.onPause(
+                            handsFreeState,
+                            detail = "Couldn't send right now. Check your server and tap Speak.",
+                        )
+                    }
+                }
+            } else {
+                updatePromptDraft(spoken)
+            }
+        },
+        onFallbackToSystemDialog = {
+            if (handsFreeState.isActive) {
+                handsFreeMicRequest = null
+                handsFreeState = HandsFreeVoiceReducer.onPause(
+                    handsFreeState,
+                    detail = "Speech recognition isn't available inline right now.",
+                )
+            } else {
+                launchSystemVoiceFallback()
+            }
+        },
+        onErrorMessage = { msg ->
+            if (handsFreeState.isActive) {
+                handsFreeMicRequest = null
+                handsFreeState = HandsFreeVoiceReducer.onPause(handsFreeState, detail = msg)
+            } else {
+                viewModel.showNotice(msg)
+            }
+        },
+        onNoMatch = {
+            if (handsFreeState.isActive) {
+                val outcome = HandsFreeVoiceReducer.onNoMatchTimeout(handsFreeState)
+                handsFreeState = outcome.nextState
+                if (outcome.shouldAutoRetryListening) {
+                    scheduleHandsFreeMic(HandsFreeVoiceReducer.SILENCE_RETRY_DELAY_MS)
+                }
+            } else {
+                viewModel.showNotice("Didn't catch that. Tap the mic to try again.")
+            }
+        },
+    )
+
+    fun endHandsFreeVoice() {
+        handsFreeMicRequest = null
+        voiceDictation.cancel()
+        readAloud.stop()
+        handsFreeState = HandsFreeVoiceReducer.stopSession()
+    }
+
+    fun startHandsFreeVoiceInternal() {
+        readAloud.stop()
+        voiceDictation.cancel()
+        handsFreeTurnBaselineAssistantId = uiState.messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id
+        handsFreeSawStreamStart = false
+        handsFreeState = HandsFreeVoiceReducer.startSession()
+        scheduleHandsFreeMic(delayMs = 0L)
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val launchHandsFree = pendingHandsFreeAfterAudioPermission
+        pendingHandsFreeAfterAudioPermission = false
+        if (granted) {
+            if (launchHandsFree) {
+                startHandsFreeVoiceInternal()
+            } else {
+                voiceDictation.startInline(promptDraft)
+            }
+        } else {
+            viewModel.showNotice("Microphone permission was denied. Enable it in Android Settings to use voice input.")
+        }
+    }
+
+    fun requestStartHandsFreeVoice() {
+        if (uiState.activeNode == null || uiState.selectedModelName.isNullOrBlank()) {
+            viewModel.showNotice("Add a server and pick a model first to start Hands-Free Voice.")
+            return
+        }
+        if (uiState.isStreaming) {
+            viewModel.showNotice("This chat is currently replying. Wait a moment or tap Stop.")
+            return
+        }
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasAudioPerm) {
+            startHandsFreeVoiceInternal()
+        } else {
+            pendingHandsFreeAfterAudioPermission = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun handleHandsFreePrimaryAction() {
+        when (handsFreeState.phase) {
+            HandsFreePhase.LISTENING -> {
+                handsFreeMicRequest = null
+                voiceDictation.cancel()
+                handsFreeState = HandsFreeVoiceReducer.onPause(handsFreeState)
+            }
+
+            HandsFreePhase.THINKING -> {
+                handsFreeMicRequest = null
+                viewModel.stopGeneration()
+                handsFreeState = HandsFreeVoiceReducer.onReplyFailedOrStopped(
+                    handsFreeState,
+                    reason = "Reply stopped. Tap Speak when you're ready.",
+                )
+            }
+
+            HandsFreePhase.SPEAKING -> {
+                readAloud.stop()
+                handsFreeState = HandsFreeVoiceReducer.onInterruptToSpeak(handsFreeState)
+                scheduleHandsFreeMic(HandsFreeVoiceReducer.INTERRUPT_MIC_SETTLE_DELAY_MS)
+            }
+
+            HandsFreePhase.PAUSED,
+            HandsFreePhase.OFF,
+            -> {
+                readAloud.stop()
+                handsFreeState = HandsFreeVoiceReducer.onInterruptToSpeak(handsFreeState)
+                scheduleHandsFreeMic(delayMs = 0L)
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = checkNotificationPermission()
+            } else if (event == Lifecycle.Event.ON_STOP && handsFreeState.phase == HandsFreePhase.LISTENING) {
+                handsFreeMicRequest = null
+                voiceDictation.cancel()
+                handsFreeState = HandsFreeVoiceReducer.onPause(
+                    handsFreeState,
+                    detail = "Paused in background \u2014 tap Speak when you're back.",
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(handsFreeState.isActive, context) {
+        val activity = context.findActivity()
+        if (handsFreeState.isActive) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    LaunchedEffect(handsFreeMicRequest) {
+        val req = handsFreeMicRequest ?: return@LaunchedEffect
+        if (req.delayMs > 0L) {
+            delay(req.delayMs)
+        }
+        if (handsFreeState.phase != HandsFreePhase.LISTENING) return@LaunchedEffect
+        val started = voiceDictation.startInline("", allowSystemFallback = false)
+        if (!started && handsFreeState.phase == HandsFreePhase.LISTENING) {
+            handsFreeState = HandsFreeVoiceReducer.onPause(
+                handsFreeState,
+                detail = "Could not open the microphone. Tap Speak to try again.",
+            )
+        }
+    }
+
+    LaunchedEffect(
+        handsFreeState.phase,
+        uiState.isStreaming,
+        uiState.messages,
+        uiState.activeSessionId,
+    ) {
+        if (handsFreeState.phase != HandsFreePhase.THINKING) return@LaunchedEffect
+        if (uiState.isStreaming) {
+            handsFreeSawStreamStart = true
+            return@LaunchedEffect
+        }
+        val latestAssistant = uiState.messages.lastOrNull { it.role == MessageRole.ASSISTANT }
+        if (latestAssistant != null && latestAssistant.id != handsFreeTurnBaselineAssistantId) {
+            when (latestAssistant.status) {
+                MessageStatus.COMPLETE,
+                MessageStatus.STOPPED,
+                -> {
+                    handsFreeTurnBaselineAssistantId = latestAssistant.id
+                    val started = readAloud.speakMessage(latestAssistant.id, latestAssistant.content)
+                    handsFreeState = HandsFreeVoiceReducer.onReplyCompleted(
+                        state = handsFreeState,
+                        messageId = latestAssistant.id,
+                        hasSpeakableText = started,
+                    )
+                }
+
+                MessageStatus.ERROR -> {
+                    handsFreeTurnBaselineAssistantId = latestAssistant.id
+                    handsFreeState = HandsFreeVoiceReducer.onReplyFailedOrStopped(
+                        state = handsFreeState,
+                        reason = latestAssistant.errorMessage ?: "Could not reach your server.",
+                    )
+                }
+
+                MessageStatus.STREAMING -> Unit
+            }
+        } else if (handsFreeSawStreamStart) {
+            handsFreeState = HandsFreeVoiceReducer.onReplyFailedOrStopped(
+                state = handsFreeState,
+                reason = "Reply stopped. Tap Speak when you're ready.",
+            )
+        }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(
             maxItems = ChatViewModel.MAX_ATTACHMENTS_PER_MESSAGE,
@@ -314,13 +602,17 @@ fun ChatScreen(
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { saved ->
-        val capture = pendingCameraCapture
-        pendingCameraCapture = null
-        if (capture != null) {
-            if (saved) {
-                viewModel.addCameraPhotoAttachment(capture.first, capture.second)
+        val uriStr = pendingCameraUriString
+        val filePath = pendingCameraFilePath
+        pendingCameraUriString = null
+        pendingCameraFilePath = null
+        if (uriStr != null && filePath != null) {
+            val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+            val file = File(filePath)
+            if (saved && uri != null) {
+                viewModel.addCameraPhotoAttachment(uri, file)
             } else {
-                runCatching { capture.second.delete() }
+                runCatching { file.delete() }
             }
         }
     }
@@ -336,8 +628,7 @@ fun ChatScreen(
     val saveMarkdownLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/markdown"),
     ) { uri ->
-        val markdown = pendingSaveMarkdown
-        pendingSaveMarkdown = null
+        val markdown = viewModel.consumeStagedExportMarkdown()
         if (uri != null && markdown != null) {
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
@@ -349,6 +640,8 @@ fun ChatScreen(
                     viewModel.showNotice(err.message ?: "Could not save Markdown file.")
                 }
             }
+        } else if (uri != null) {
+            viewModel.showNotice("Export expired before saving. Please try exporting again.")
         }
     }
 
@@ -374,6 +667,7 @@ fun ChatScreen(
         if (hasAudioPerm) {
             voiceDictation.startInline(promptDraft)
         } else {
+            pendingHandsFreeAfterAudioPermission = false
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -384,10 +678,12 @@ fun ChatScreen(
             viewModel.showNotice("Could not prepare camera capture.")
             return
         }
-        pendingCameraCapture = capture
+        pendingCameraUriString = capture.first.toString()
+        pendingCameraFilePath = capture.second.absolutePath
         val launched = runCatching { takePictureLauncher.launch(capture.first) }.isSuccess
         if (!launched) {
-            pendingCameraCapture = null
+            pendingCameraUriString = null
+            pendingCameraFilePath = null
             runCatching { capture.second.delete() }
             viewModel.showNotice("No camera app was found on this phone.")
         }
@@ -399,6 +695,39 @@ fun ChatScreen(
         onConsumeOpenSessionRequest(req.eventId)
     }
 
+    LaunchedEffect(assistLaunchRequest?.eventId, uiState.hasLoadedInitialData) {
+        val req = assistLaunchRequest ?: return@LaunchedEffect
+        if (!uiState.hasLoadedInitialData) return@LaunchedEffect
+        onConsumeAssistLaunchRequest(req.eventId)
+        when (
+            AssistLaunchPolicy.resolveAction(
+                isAnyStreamRunning = uiState.activeStreamingSessionId != null,
+                preferHandsFreeVoice = uiState.assistantStartsHandsFreeVoice,
+                hasReadyServerAndModel = uiState.canSend,
+            )
+        ) {
+            AssistLaunchAction.KEEP_ACTIVE_STREAM -> {
+                uiState.activeStreamingSessionId?.let(viewModel::selectSession)
+            }
+
+            AssistLaunchAction.START_HANDS_FREE_VOICE -> {
+                if (uiState.activeSessionId != null) {
+                    viewModel.startNewChat()
+                }
+                requestStartHandsFreeVoice()
+            }
+
+            AssistLaunchAction.START_NEW_TEXT_CHAT -> {
+                if (uiState.activeSessionId != null) {
+                    viewModel.startNewChat()
+                }
+                if (uiState.nodes.isEmpty()) {
+                    viewModel.showNotice("Add a server in Server Nodes to start chatting.")
+                }
+            }
+        }
+    }
+
     LaunchedEffect(incomingShare?.id) {
         val share = incomingShare ?: return@LaunchedEffect
         viewModel.handleIncomingShare(share)
@@ -407,11 +736,18 @@ fun ChatScreen(
 
     LaunchedEffect(uiState.pendingDraftTextUpdate?.id) {
         val update = uiState.pendingDraftTextUpdate ?: return@LaunchedEffect
-        promptDraft = if (update.replaceExisting) {
+        val targetSessionId = uiState.activeSessionId
+        if (draftOwnerSessionId != targetSessionId) {
+            viewModel.saveDraft(draftOwnerSessionId, promptDraft)
+            draftOwnerSessionId = targetSessionId
+            promptDraft = viewModel.getDraft(targetSessionId)
+        }
+        val merged = if (update.replaceExisting) {
             update.text
         } else {
             IncomingShareParser.mergeWithDraft(promptDraft, update.text)
         }
+        updatePromptDraft(merged)
         viewModel.consumePendingDraftTextUpdate(update.id)
     }
 
@@ -428,8 +764,32 @@ fun ChatScreen(
     }
 
     LaunchedEffect(uiState.activeSessionId) {
-        readAloud.stop()
-        voiceDictation.cancel()
+        val createdFirstHandsFreeSession =
+            previousSessionIdForHandsFree == null &&
+                uiState.activeSessionId != null &&
+                handsFreeState.isActive
+        previousSessionIdForHandsFree = uiState.activeSessionId
+
+        if (!createdFirstHandsFreeSession) {
+            if (handsFreeState.isActive) {
+                endHandsFreeVoice()
+            } else {
+                readAloud.stop()
+                voiceDictation.cancel()
+            }
+        }
+        if (draftOwnerSessionId != uiState.activeSessionId) {
+            viewModel.saveDraft(draftOwnerSessionId, promptDraft)
+            draftOwnerSessionId = uiState.activeSessionId
+            promptDraft = viewModel.getDraft(uiState.activeSessionId)
+        }
+    }
+
+    LaunchedEffect(uiState.selectedNodeId, uiState.selectedNodeHealth.status) {
+        val nodeId = uiState.selectedNodeId ?: return@LaunchedEffect
+        if (uiState.selectedNodeHealth.status == NodeReachability.ONLINE) {
+            viewModel.refreshModelRuntimeQuietly(nodeId)
+        }
     }
 
     LaunchedEffect(drawerState.isClosed) {
@@ -447,7 +807,7 @@ fun ChatScreen(
                 totalSessionCount = uiState.totalSessionCount,
                 searchQuery = uiState.searchQuery,
                 activeSessionId = uiState.activeSessionId,
-                streamingSessionId = uiState.activeStreamingSessionId,
+                activeStreamsBySessionId = uiState.activeStreamsBySessionId,
                 notifyOnBackgroundComplete = uiState.notifyOnBackgroundComplete && hasNotificationPermission,
                 activeThemeName = uiState.activeThemeName,
                 win98ThemeUnlocked = uiState.win98ThemeUnlocked,
@@ -455,26 +815,24 @@ fun ChatScreen(
                 onSearchQueryChange = viewModel::updateSearchQuery,
                 onRetroBadgeTap = viewModel::onRetroBadgeTapped,
                 onNewChat = {
-                    readAloud.stop()
-                    voiceDictation.cancel()
+                    endHandsFreeVoice()
                     viewModel.clearSearchQuery()
                     viewModel.startNewChat()
                     scope.launch { drawerState.close() }
                 },
                 onNewChatInFolder = { folderId ->
-                    readAloud.stop()
-                    voiceDictation.cancel()
+                    endHandsFreeVoice()
                     viewModel.clearSearchQuery()
                     viewModel.startNewChatInFolder(folderId)
                     scope.launch { drawerState.close() }
                 },
                 onSelectSession = { sessionId ->
-                    readAloud.stop()
-                    voiceDictation.cancel()
+                    endHandsFreeVoice()
                     viewModel.clearSearchQuery()
                     viewModel.selectSession(sessionId)
                     scope.launch { drawerState.close() }
                 },
+                onStopSessionStream = viewModel::stopStreamForSession,
                 onRenameSession = viewModel::renameSession,
                 onTogglePinSession = viewModel::toggleSessionPinned,
                 onMoveSessionToFolder = viewModel::moveSessionToFolder,
@@ -488,8 +846,7 @@ fun ChatScreen(
                 onTogglePinFolder = viewModel::toggleFolderPinned,
                 onDeleteFolder = viewModel::deleteFolder,
                 onOpenServerSettings = {
-                    readAloud.stop()
-                    voiceDictation.cancel()
+                    endHandsFreeVoice()
                     viewModel.clearSearchQuery()
                     scope.launch { drawerState.close() }
                     onNavigateToNodes()
@@ -509,54 +866,100 @@ fun ChatScreen(
             snackbarHostState = snackbarHostState,
             isListeningVoice = voiceDictation.isListening,
             speakingMessageId = readAloud.speakingMessageId,
-            onPromptChange = { promptDraft = it },
+            handsFreeState = handsFreeState,
+            onPromptChange = ::updatePromptDraft,
             onOpenDrawer = { scope.launch { drawerState.open() } },
             onOpenNodePicker = {
                 viewModel.refreshNodeHealthIfStale()
+                viewModel.refreshOnlineNodesModelRuntime()
                 showNodePicker = true
             },
             onOpenTuning = { showTuningSheet = true },
             onNewChat = {
-                readAloud.stop()
-                voiceDictation.cancel()
+                endHandsFreeVoice()
                 viewModel.startNewChat()
             },
             onClearDraftFolder = viewModel::clearDraftFolder,
             onOpenAttachments = { showAttachmentSheet = true },
             onOpenPromptShortcuts = { showPromptShortcutsSheet = true },
             onSelectShortcut = { shortcut ->
-                promptDraft = DefaultPromptShortcuts.applyShortcutToDraft(promptDraft, shortcut.promptText)
+                updatePromptDraft(DefaultPromptShortcuts.applyShortcutToDraft(promptDraft, shortcut.promptText))
             },
             onRemovePendingAttachment = viewModel::removePendingAttachment,
             onPreviewImage = { previewImageAttachment = it },
             onToggleVoiceInput = ::handleMicTap,
+            onStartHandsFreeVoice = ::requestStartHandsFreeVoice,
+            onHandsFreePrimaryAction = ::handleHandsFreePrimaryAction,
+            onEndHandsFreeVoice = ::endHandsFreeVoice,
             onToggleReadAloud = { message ->
+                if (handsFreeState.isActive) {
+                    endHandsFreeVoice()
+                }
                 readAloud.toggleRead(message.id, message.content)
             },
             onSend = {
-                voiceDictation.cancel()
-                readAloud.stop()
                 val text = promptDraft
-                promptDraft = ""
-                viewModel.sendMessage(text)
-                maybePromptNotificationPermissionOnce()
+                if (viewModel.sendMessage(text)) {
+                    voiceDictation.cancel()
+                    readAloud.stop()
+                    updatePromptDraft("")
+                    maybePromptNotificationPermissionOnce()
+                }
+            },
+            onQueueFollowUp = {
+                val text = promptDraft
+                if (viewModel.queueFollowUpMessage(text)) {
+                    voiceDictation.cancel()
+                    updatePromptDraft("")
+                }
+            },
+            onCancelQueuedFollowUp = viewModel::cancelQueuedFollowUp,
+            onEditQueuedFollowUp = { queuedText ->
+                viewModel.cancelQueuedFollowUp()
+                updatePromptDraft(queuedText)
+            },
+            onStopAndSteer = {
+                val text = promptDraft
+                if (viewModel.stopAndSteer(text)) {
+                    voiceDictation.cancel()
+                    readAloud.stop()
+                    updatePromptDraft("")
+                    maybePromptNotificationPermissionOnce()
+                }
+            },
+            onSteerWithQueuedFollowUp = {
+                if (viewModel.steerWithQueuedFollowUp()) {
+                    readAloud.stop()
+                    maybePromptNotificationPermissionOnce()
+                }
             },
             onStop = viewModel::stopGeneration,
             onRetryMessage = { id ->
                 readAloud.stop()
                 viewModel.retryAssistantMessage(id)
             },
+            onContinueReply = {
+                readAloud.stop()
+                if (viewModel.continueTruncatedReply()) {
+                    maybePromptNotificationPermissionOnce()
+                }
+            },
             onEditMessage = { id, newContent ->
                 readAloud.stop()
                 viewModel.editAndResendUserMessage(id, newContent)
             },
             onBranchMessage = { id ->
-                readAloud.stop()
-                voiceDictation.cancel()
+                endHandsFreeVoice()
                 viewModel.branchFromMessage(id)
             },
             onRetroBadgeTap = viewModel::onRetroBadgeTapped,
-            onManageServers = onNavigateToNodes,
+            onWakeSelectedNode = { uiState.activeNode?.let(viewModel::wakeNode) },
+            onCancelWakeSelectedNode = { uiState.selectedNodeId?.let(viewModel::cancelWakeNode) },
+            onDismissWakeStatus = { uiState.selectedNodeId?.let(viewModel::dismissWakeStatus) },
+            onManageServers = {
+                endHandsFreeVoice()
+                onNavigateToNodes()
+            },
         )
     }
 
@@ -565,12 +968,16 @@ fun ChatScreen(
             nodes = uiState.nodes,
             activeRouteByNodeId = uiState.activeRouteByNodeId,
             nodeHealthByNodeId = uiState.nodeHealthByNodeId,
+            modelRuntimeByNodeId = uiState.modelRuntimeByNodeId,
+            wakeProgressByNodeId = uiState.wakeProgressByNodeId,
             selectedNodeId = uiState.selectedNodeId,
             selectedModelName = uiState.selectedModelName,
             refreshingNodeIds = uiState.refreshingNodeIds,
             errorByNodeId = uiState.pickerErrorByNodeId,
             onSelectModel = viewModel::selectNodeAndModel,
             onRefreshNode = viewModel::refreshNodeModels,
+            onWakeNode = viewModel::wakeNode,
+            onCancelWakeNode = viewModel::cancelWakeNode,
             onManageServers = onNavigateToNodes,
             onDismiss = { showNodePicker = false },
         )
@@ -581,6 +988,7 @@ fun ChatScreen(
         ChatTuningSheet(
             activeNode = uiState.activeNode,
             chatOverrides = uiState.chatTuningOverrides,
+            contextSummary = uiState.contextSummary,
             canExportChat = activeSessionId != null && uiState.messages.isNotEmpty(),
             onExportChat = {
                 if (activeSessionId != null) {
@@ -628,12 +1036,12 @@ fun ChatScreen(
                         viewModel.showNotice("Could not prepare chat export.")
                         return@launch
                     }
-                    pendingSaveMarkdown = markdown
+                    viewModel.stageExportMarkdown(markdown)
                     val launched = runCatching {
                         saveMarkdownLauncher.launch(target.suggestedFilename)
                     }.isSuccess
                     if (!launched) {
-                        pendingSaveMarkdown = null
+                        viewModel.clearStagedExportMarkdown()
                         viewModel.showNotice("Could not open the file picker.")
                     }
                 }
@@ -686,7 +1094,7 @@ fun ChatScreen(
         PromptShortcutsSheet(
             shortcuts = uiState.promptShortcuts,
             onSelectShortcut = { shortcut ->
-                promptDraft = DefaultPromptShortcuts.applyShortcutToDraft(promptDraft, shortcut.promptText)
+                updatePromptDraft(DefaultPromptShortcuts.applyShortcutToDraft(promptDraft, shortcut.promptText))
             },
             onSaveShortcut = viewModel::savePromptShortcut,
             onDeleteShortcut = viewModel::deletePromptShortcut,
@@ -735,6 +1143,7 @@ fun ChatScreenContent(
     snackbarHostState: SnackbarHostState,
     isListeningVoice: Boolean = false,
     speakingMessageId: String? = null,
+    handsFreeState: HandsFreeVoiceState = HandsFreeVoiceState(),
     onPromptChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenNodePicker: () -> Unit,
@@ -747,13 +1156,25 @@ fun ChatScreenContent(
     onRemovePendingAttachment: (String) -> Unit = {},
     onPreviewImage: (ChatAttachment) -> Unit = {},
     onToggleVoiceInput: () -> Unit = {},
+    onStartHandsFreeVoice: () -> Unit = {},
+    onHandsFreePrimaryAction: () -> Unit = {},
+    onEndHandsFreeVoice: () -> Unit = {},
     onToggleReadAloud: (ChatMessage) -> Unit = {},
     onSend: () -> Unit,
+    onQueueFollowUp: () -> Unit = {},
+    onCancelQueuedFollowUp: () -> Unit = {},
+    onEditQueuedFollowUp: (String) -> Unit = {},
+    onStopAndSteer: () -> Unit = {},
+    onSteerWithQueuedFollowUp: () -> Unit = {},
     onStop: () -> Unit,
     onRetryMessage: (String) -> Unit,
+    onContinueReply: () -> Unit = {},
     onEditMessage: (messageId: String, newContent: String) -> Unit = { _, _ -> },
     onBranchMessage: (String) -> Unit = {},
     onRetroBadgeTap: () -> Unit = {},
+    onWakeSelectedNode: () -> Unit = {},
+    onCancelWakeSelectedNode: () -> Unit = {},
+    onDismissWakeStatus: () -> Unit = {},
     onManageServers: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -761,17 +1182,25 @@ fun ChatScreenContent(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var autoScrollEnabled by remember { mutableStateOf(true) }
-    var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var editDraft by remember { mutableStateOf("") }
+    var editingMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editDraft by rememberSaveable { mutableStateOf("") }
+    var retryConfirmMessageId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val isAtBottom by remember {
         derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
             if (total == 0) {
                 true
             } else {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()
-                lastVisible != null && lastVisible.index >= total - 1
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+                if (lastVisible == null || lastVisible.index < total - 1) {
+                    false
+                } else {
+                    val itemBottom = lastVisible.offset + lastVisible.size
+                    val viewportBottom = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding
+                    itemBottom <= viewportBottom + 48
+                }
             }
         }
     }
@@ -789,7 +1218,10 @@ fun ChatScreenContent(
     LaunchedEffect(uiState.activeSessionId) {
         autoScrollEnabled = true
         if (uiState.messages.isNotEmpty()) {
-            listState.scrollToItem(uiState.messages.lastIndex)
+            listState.scrollToItem(
+                index = uiState.messages.lastIndex,
+                scrollOffset = Int.MAX_VALUE / 4,
+            )
         }
     }
 
@@ -822,6 +1254,7 @@ fun ChatScreenContent(
                 selectedNodeHealth = uiState.selectedNodeHealth,
                 hasNodes = uiState.nodes.isNotEmpty(),
                 hasActiveTuning = uiState.hasActiveTuning,
+                backgroundActiveStreamCount = uiState.otherActiveStreamCount,
                 canStartNewChat = uiState.activeSessionId != null || uiState.messages.isNotEmpty(),
                 onOpenDrawer = onOpenDrawer,
                 onOpenPicker = onOpenNodePicker,
@@ -830,36 +1263,126 @@ fun ChatScreenContent(
             )
         },
         bottomBar = {
-            ChatInputBar(
-                value = promptDraft,
-                onValueChange = onPromptChange,
-                promptShortcuts = uiState.promptShortcuts,
-                showQuickShortcuts = uiState.messages.isEmpty() &&
-                    uiState.nodes.isNotEmpty() &&
-                    !uiState.selectedModelName.isNullOrBlank(),
-                pendingAttachments = uiState.pendingAttachments,
-                isProcessingAttachments = uiState.isProcessingAttachments,
-                isStreaming = uiState.isStreaming,
-                isListeningVoice = isListeningVoice,
-                canSend = uiState.canSendPrompt(promptDraft),
-                placeholderText = when {
-                    isListeningVoice -> "Listening\u2026"
-                    uiState.nodes.isEmpty() -> "Add a server to start chatting\u2026"
-                    uiState.selectedModelName.isNullOrBlank() -> "Pick a model above\u2026"
-                    else -> "Message ${uiState.selectedNodeName ?: "LANline"}"
-                },
-                onOpenAttachments = onOpenAttachments,
-                onSelectShortcut = onSelectShortcut,
-                onOpenPromptShortcuts = onOpenPromptShortcuts,
-                onRemovePendingAttachment = onRemovePendingAttachment,
-                onPreviewImage = onPreviewImage,
-                onToggleVoiceInput = onToggleVoiceInput,
-                onSend = {
-                    autoScrollEnabled = true
-                    onSend()
-                },
-                onStop = onStop,
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val activeNode = uiState.activeNode
+                val activeWakeProgress = uiState.selectedNodeWakeProgress
+                if (activeNode != null &&
+                    activeNode.canWake &&
+                    !uiState.isStreaming &&
+                    (uiState.selectedNodeHealth.status == NodeReachability.OFFLINE || activeWakeProgress != null)
+                ) {
+                    SelectedServerWakeBanner(
+                        nodeName = activeNode.name,
+                        wakeProgress = activeWakeProgress,
+                        onWake = onWakeSelectedNode,
+                        onCancel = onCancelWakeSelectedNode,
+                        onDismiss = onDismissWakeStatus,
+                    )
+                }
+                if (uiState.contextSummary.isLargeContext && !uiState.isStreaming) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenTuning),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            val warningText = if (uiState.contextSummary.percentFull != null) {
+                                "Context memory ${ReplyStatsFormatter.formatContextSummaryLabel(uiState.contextSummary)} \u00B7 Tap to review"
+                            } else {
+                                "Large context (${ReplyStatsFormatter.formatContextSummaryLabel(uiState.contextSummary)}) \u00B7 Tap to review"
+                            }
+                            Text(
+                                text = warningText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                uiState.queuedFollowUp?.let { queued ->
+                    QueuedFollowUpBanner(
+                        queued = queued,
+                        isStreaming = uiState.isStreaming,
+                        onSteerNow = {
+                            autoScrollEnabled = true
+                            onSteerWithQueuedFollowUp()
+                        },
+                        onEdit = { onEditQueuedFollowUp(queued.text) },
+                        onCancel = onCancelQueuedFollowUp,
+                    )
+                }
+                if (uiState.canQueueOrSteer && promptDraft.isNotBlank() && !handsFreeState.isActive) {
+                    StreamingSteerActionsBar(
+                        onQueueNext = onQueueFollowUp,
+                        onStopAndSteer = {
+                            autoScrollEnabled = true
+                            onStopAndSteer()
+                        },
+                    )
+                }
+                if (handsFreeState.isActive) {
+                    HandsFreeVoiceBar(
+                        state = handsFreeState,
+                        workingStatusLabel = uiState.workingStatusLabel,
+                        serverName = uiState.selectedNodeName,
+                        onPrimaryAction = onHandsFreePrimaryAction,
+                        onEndSession = onEndHandsFreeVoice,
+                    )
+                } else {
+                    ChatInputBar(
+                        value = promptDraft,
+                        onValueChange = onPromptChange,
+                        promptShortcuts = uiState.promptShortcuts,
+                        showQuickShortcuts = uiState.messages.isEmpty() &&
+                            uiState.nodes.isNotEmpty() &&
+                            !uiState.selectedModelName.isNullOrBlank(),
+                        pendingAttachments = uiState.pendingAttachments,
+                        isProcessingAttachments = uiState.isProcessingAttachments,
+                        isStreaming = uiState.isStreaming,
+                        isListeningVoice = isListeningVoice,
+                        canSend = uiState.canSendPrompt(promptDraft),
+                        canStartHandsFreeVoice = uiState.canSend &&
+                            promptDraft.isBlank() &&
+                            uiState.pendingAttachments.isEmpty() &&
+                            !isListeningVoice,
+                        placeholderText = when {
+                            isListeningVoice -> "Listening\u2026"
+                            uiState.isStreaming -> "Type to queue or steer\u2026"
+                            uiState.nodes.isEmpty() -> "Add a server to start chatting\u2026"
+                            uiState.selectedModelName.isNullOrBlank() -> "Pick a model above\u2026"
+                            else -> "Message ${uiState.selectedNodeName ?: "LANline"}"
+                        },
+                        onOpenAttachments = onOpenAttachments,
+                        onSelectShortcut = onSelectShortcut,
+                        onOpenPromptShortcuts = onOpenPromptShortcuts,
+                        onRemovePendingAttachment = onRemovePendingAttachment,
+                        onPreviewImage = onPreviewImage,
+                        onToggleVoiceInput = onToggleVoiceInput,
+                        onStartHandsFreeVoice = onStartHandsFreeVoice,
+                        onSend = {
+                            autoScrollEnabled = true
+                            onSend()
+                        },
+                        onStop = onStop,
+                    )
+                }
+            }
         },
     ) { innerPadding ->
         val bodyBackdrop = when {
@@ -918,7 +1441,7 @@ fun ChatScreenContent(
                                     onPreviewImage = onPreviewImage,
                                     onEditClick = {
                                         editDraft = message.content
-                                        editingMessage = message
+                                        editingMessageId = message.id
                                     },
                                     onBranchClick = { onBranchMessage(message.id) },
                                 )
@@ -938,11 +1461,27 @@ fun ChatScreenContent(
                                     canBranch = !uiState.isStreaming &&
                                         message.status != MessageStatus.STREAMING &&
                                         message.status != MessageStatus.ERROR,
+                                    canContinue = !uiState.isStreaming &&
+                                        message.id == latestAssistantId &&
+                                        message.status == MessageStatus.COMPLETE &&
+                                        message.wasTruncatedByLength &&
+                                        uiState.canSend,
                                     onToggleReadAloud = { onToggleReadAloud(message) },
                                     onBranch = { onBranchMessage(message.id) },
-                                    onRetry = {
+                                    onContinue = {
                                         autoScrollEnabled = true
-                                        onRetryMessage(message.id)
+                                        onContinueReply()
+                                    },
+                                    onRetry = {
+                                        val hasLaterMessages = uiState.messages.any {
+                                            it.orderIndex > message.orderIndex
+                                        }
+                                        if (hasLaterMessages) {
+                                            retryConfirmMessageId = message.id
+                                        } else {
+                                            autoScrollEnabled = true
+                                            onRetryMessage(message.id)
+                                        }
                                     },
                                 )
                             }
@@ -963,7 +1502,10 @@ fun ChatScreenContent(
                                 autoScrollEnabled = true
                                 scope.launch {
                                     if (uiState.messages.isNotEmpty()) {
-                                        listState.animateScrollToItem(uiState.messages.lastIndex)
+                                        listState.scrollToItem(
+                                            index = uiState.messages.lastIndex,
+                                            scrollOffset = Int.MAX_VALUE / 4,
+                                        )
                                     }
                                 }
                             },
@@ -983,6 +1525,9 @@ fun ChatScreenContent(
         }
     }
 
+    val editingMessage = editingMessageId?.let { targetId ->
+        uiState.messages.firstOrNull { it.id == targetId }
+    }
     editingMessage?.let { target ->
         val hasLaterMessages = uiState.messages.any { it.orderIndex > target.orderIndex }
         EditUserMessageDialog(
@@ -990,12 +1535,45 @@ fun ChatScreenContent(
             hasAttachments = target.attachments.isNotEmpty(),
             hasLaterMessages = hasLaterMessages,
             onDraftChange = { editDraft = it },
-            onDismiss = { editingMessage = null },
+            onDismiss = { editingMessageId = null },
             onConfirm = {
                 val updated = editDraft
-                editingMessage = null
+                editingMessageId = null
                 autoScrollEnabled = true
                 onEditMessage(target.id, updated)
+            },
+        )
+    }
+
+    val retryTarget = retryConfirmMessageId?.let { targetId ->
+        uiState.messages.firstOrNull { it.id == targetId }
+    }
+    retryTarget?.let { target ->
+        val laterCount = uiState.messages.count { it.orderIndex > target.orderIndex }
+        val laterNoun = if (laterCount == 1) "later message" else "later messages"
+        AlertDialog(
+            onDismissRequest = { retryConfirmMessageId = null },
+            title = { Text("Regenerate from here?") },
+            text = {
+                Text(
+                    "Retrying this older reply will replace it and remove $laterCount $laterNoun in this chat. You can use Branch instead if you want to keep the rest of the conversation.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        retryConfirmMessageId = null
+                        autoScrollEnabled = true
+                        onRetryMessage(target.id)
+                    },
+                ) {
+                    Text("Regenerate")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { retryConfirmMessageId = null }) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -1142,6 +1720,7 @@ private fun ChatTopBar(
     selectedNodeHealth: NodeHealth,
     hasNodes: Boolean,
     hasActiveTuning: Boolean,
+    backgroundActiveStreamCount: Int = 0,
     canStartNewChat: Boolean,
     onOpenDrawer: () -> Unit,
     onOpenPicker: () -> Unit,
@@ -1257,11 +1836,22 @@ private fun ChatTopBar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        imageVector = Icons.Rounded.Menu,
-                        contentDescription = "Open chat history",
-                        tint = themeStyle.onTopBar,
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = "Open chat history",
+                            tint = themeStyle.onTopBar,
+                        )
+                        if (backgroundActiveStreamCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(themeStyle.accentTrim),
+                            )
+                        }
+                    }
                 }
 
                 Box(
@@ -1372,11 +1962,22 @@ private fun ChatTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onOpenDrawer) {
-                Icon(
-                    imageVector = Icons.Rounded.Menu,
-                    contentDescription = "Open chat history",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Menu,
+                        contentDescription = "Open chat history",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (backgroundActiveStreamCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary),
+                        )
+                    }
+                }
             }
 
             // Center unified Node & Model pill
@@ -2097,8 +2698,10 @@ private fun AssistantMessageBlock(
     isSpeaking: Boolean = false,
     canRegenerate: Boolean,
     canBranch: Boolean = false,
+    canContinue: Boolean = false,
     onToggleReadAloud: () -> Unit = {},
     onBranch: () -> Unit = {},
+    onContinue: () -> Unit = {},
     onRetry: () -> Unit,
     initialThinkingExpanded: Boolean = false,
 ) {
@@ -2163,6 +2766,53 @@ private fun AssistantMessageBlock(
             )
         }
 
+        if (message.wasTruncatedByLength && message.status == MessageStatus.COMPLETE) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Text(
+                        text = "Reply reached the length limit.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (canContinue) {
+                        Button(
+                            onClick = onContinue,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Continue",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (message.status == MessageStatus.ERROR && !message.errorMessage.isNullOrBlank()) {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -2204,6 +2854,23 @@ private fun AssistantMessageBlock(
                     }
                 }
             }
+        }
+
+        val replyStatsText = remember(
+            message.status,
+            message.completionTokens,
+            message.generationDurationMs,
+            message.content.length,
+            message.reasoningContent?.length,
+        ) {
+            ReplyStatsFormatter.formatReplyStats(message)
+        }
+        if (replyStatsText != null) {
+            Text(
+                text = replyStatsText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
         }
 
         // Subtle post-completion action row (Copy / Listen / Branch / Regenerate)
@@ -2584,6 +3251,7 @@ private fun ChatInputBar(
     isStreaming: Boolean,
     isListeningVoice: Boolean = false,
     canSend: Boolean,
+    canStartHandsFreeVoice: Boolean = false,
     placeholderText: String,
     onOpenAttachments: () -> Unit = {},
     onSelectShortcut: (PromptShortcut) -> Unit = {},
@@ -2591,6 +3259,7 @@ private fun ChatInputBar(
     onRemovePendingAttachment: (String) -> Unit = {},
     onPreviewImage: (ChatAttachment) -> Unit = {},
     onToggleVoiceInput: () -> Unit = {},
+    onStartHandsFreeVoice: () -> Unit = {},
     onSend: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -2701,14 +3370,24 @@ private fun ChatInputBar(
                             size = 36.dp,
                             iconTint = if (isListeningVoice) MaterialTheme.colorScheme.error else Color.Black,
                         )
-                        Win98SquareIconButton(
-                            icon = Icons.Rounded.ArrowUpward,
-                            contentDescription = "Send message",
-                            onClick = onSend,
-                            enabled = canSend,
-                            size = 36.dp,
-                            iconTint = if (canSend) MaterialTheme.colorScheme.primary else Color.DarkGray,
-                        )
+                        if (canStartHandsFreeVoice) {
+                            Win98SquareIconButton(
+                                icon = Icons.Rounded.GraphicEq,
+                                contentDescription = "Start hands-free voice conversation",
+                                onClick = onStartHandsFreeVoice,
+                                size = 36.dp,
+                                iconTint = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Win98SquareIconButton(
+                                icon = Icons.Rounded.ArrowUpward,
+                                contentDescription = "Send message",
+                                onClick = onSend,
+                                enabled = canSend,
+                                size = 36.dp,
+                                iconTint = if (canSend) MaterialTheme.colorScheme.primary else Color.DarkGray,
+                            )
+                        }
                     }
                 }
             } else {
@@ -2831,23 +3510,41 @@ private fun ChatInputBar(
 
                             Spacer(modifier = Modifier.width(4.dp))
 
-                            FilledIconButton(
-                                onClick = onSend,
-                                enabled = canSend,
-                                shape = if (themeStyle.isCustomTheme) themeStyle.shapeFor(20.dp) else CircleShape,
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                ),
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowUpward,
-                                    contentDescription = "Send message",
-                                    modifier = Modifier.size(20.dp),
-                                )
+                            if (canStartHandsFreeVoice) {
+                                FilledIconButton(
+                                    onClick = onStartHandsFreeVoice,
+                                    shape = if (themeStyle.isCustomTheme) themeStyle.shapeFor(20.dp) else CircleShape,
+                                    colors = IconButtonDefaults.filledIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    ),
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GraphicEq,
+                                        contentDescription = "Start hands-free voice conversation",
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            } else {
+                                FilledIconButton(
+                                    onClick = onSend,
+                                    enabled = canSend,
+                                    shape = if (themeStyle.isCustomTheme) themeStyle.shapeFor(20.dp) else CircleShape,
+                                    colors = IconButtonDefaults.filledIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                                        disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                    ),
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowUpward,
+                                        contentDescription = "Send message",
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -3002,6 +3699,38 @@ fun ChatScreenThinkingPreview() {
                     canRegenerate = true,
                     onRetry = {},
                     initialThinkingExpanded = true,
+                )
+            }
+        }
+    }
+}
+
+@Preview(name = "Chat - Reply Stats & Length Limit (Dark)", showBackground = true, widthDp = 390)
+@Composable
+fun ChatScreenStatsAndContinuePreview() {
+    val sampleMessage = ChatMessage(
+        id = "m-stats",
+        sessionId = "s-stats",
+        role = MessageRole.ASSISTANT,
+        content = "Here is step 1 through step 4 of the migration checklist. Let me walk through the final verification step next—",
+        finishReason = "length",
+        promptTokens = 1_420,
+        completionTokens = 512,
+        generationDurationMs = 11_400L,
+        status = MessageStatus.COMPLETE,
+        orderIndex = 1,
+    )
+    LanlineTheme(darkTheme = true) {
+        Surface(color = MaterialTheme.colorScheme.background) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                AssistantMessageBlock(
+                    message = sampleMessage,
+                    workingStatusLabel = null,
+                    canRegenerate = true,
+                    canBranch = true,
+                    canContinue = true,
+                    onContinue = {},
+                    onRetry = {},
                 )
             }
         }
@@ -3319,6 +4048,403 @@ fun ChatScreenWin98ConversationPreview() {
                 selectedModelName = "deepseek-r1-32b",
             ),
             promptDraft = "",
+            snackbarHostState = remember { SnackbarHostState() },
+            onPromptChange = {},
+            onOpenDrawer = {},
+            onOpenNodePicker = {},
+            onNewChat = {},
+            onSend = {},
+            onStop = {},
+            onRetryMessage = {},
+            onManageServers = {},
+        )
+    }
+}
+
+@Preview(name = "Chat - Hands-Free Voice Active (Dark)", showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+fun ChatScreenHandsFreeVoicePreview() {
+    val sampleMessages = listOf(
+        ChatMessage(
+            id = "hf1",
+            sessionId = "s_hf",
+            role = MessageRole.USER,
+            content = "How long should I roast broccoli at 425 degrees so the edges get crispy?",
+            orderIndex = 0,
+        ),
+        ChatMessage(
+            id = "hf2",
+            sessionId = "s_hf",
+            role = MessageRole.ASSISTANT,
+            content = "Roast dry florets tossed with olive oil and salt at **425\u00B0F** for **18 to 22 minutes**, flipping halfway through.",
+            orderIndex = 1,
+        ),
+    )
+    LanlineTheme(darkTheme = true) {
+        ChatScreenContent(
+            uiState = ChatUiState(
+                nodes = previewNodes,
+                nodeHealthByNodeId = mapOf(
+                    "n1" to NodeHealth(status = NodeReachability.ONLINE, checkedAtMs = 1L, latencyMs = 12L),
+                ),
+                activeSessionId = "s_hf",
+                messages = sampleMessages,
+                selectedNodeId = "n1",
+                selectedNodeName = "5090 Desktop",
+                selectedModelName = "qwen2.5-32b-instruct",
+            ),
+            promptDraft = "",
+            snackbarHostState = remember { SnackbarHostState() },
+            handsFreeState = HandsFreeVoiceState(
+                phase = HandsFreePhase.SPEAKING,
+                speakingMessageId = "hf2",
+            ),
+            speakingMessageId = "hf2",
+            onPromptChange = {},
+            onOpenDrawer = {},
+            onOpenNodePicker = {},
+            onNewChat = {},
+            onSend = {},
+            onStop = {},
+            onRetryMessage = {},
+            onManageServers = {},
+        )
+    }
+}
+
+@Composable
+private fun SelectedServerWakeBanner(
+    nodeName: String,
+    wakeProgress: NodeWakeProgress?,
+    onWake: () -> Unit,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val bgColor = when (wakeProgress?.phase) {
+        WakePhase.AWAKE -> MaterialTheme.colorScheme.tertiaryContainer
+        WakePhase.FAILED -> MaterialTheme.colorScheme.errorContainer
+        WakePhase.SENDING,
+        WakePhase.WAITING,
+        -> MaterialTheme.colorScheme.primaryContainer
+        null -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val fgColor = when (wakeProgress?.phase) {
+        WakePhase.AWAKE -> MaterialTheme.colorScheme.onTertiaryContainer
+        WakePhase.FAILED -> MaterialTheme.colorScheme.onErrorContainer
+        WakePhase.SENDING,
+        WakePhase.WAITING,
+        -> MaterialTheme.colorScheme.onPrimaryContainer
+        null -> MaterialTheme.colorScheme.onSurface
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bgColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PowerSettingsNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = if (wakeProgress == null) MaterialTheme.colorScheme.primary else fgColor,
+                )
+                Text(
+                    text = wakeProgress?.detail ?: "$nodeName appears offline",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = fgColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                when (wakeProgress?.phase) {
+                    null -> {
+                        Button(
+                            onClick = onWake,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text("Wake", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    WakePhase.SENDING,
+                    WakePhase.WAITING,
+                    -> {
+                        TextButton(onClick = onCancel) {
+                            Text("Cancel", color = fgColor)
+                        }
+                    }
+
+                    WakePhase.FAILED -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(onClick = onWake) {
+                                Text("Retry", color = fgColor)
+                            }
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss wake error",
+                                    tint = fgColor,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    WakePhase.AWAKE -> {
+                        TextButton(onClick = onDismiss) {
+                            Text("OK", color = fgColor)
+                        }
+                    }
+                }
+            }
+            if (wakeProgress?.isInProgress == true) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Preview(name = "Chat - Offline Server Wake Banner (Dark)", showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+fun ChatScreenOfflineWakePreview() {
+    val wakeNodes = listOf(
+        ServerNode(
+            id = "n1",
+            name = "5090 Desktop",
+            baseUrl = "http://100.64.1.20:1234/v1",
+            localWifiUrl = "http://192.168.1.50:1234/v1",
+            wakeMacAddress = "AA:BB:CC:DD:EE:FF",
+            cachedModels = listOf("qwen2.5-32b-instruct"),
+        ),
+    )
+    LanlineTheme(darkTheme = true) {
+        ChatScreenContent(
+            uiState = ChatUiState(
+                nodes = wakeNodes,
+                nodeHealthByNodeId = mapOf(
+                    "n1" to NodeHealth(status = NodeReachability.OFFLINE, checkedAtMs = 1L, detail = "Offline"),
+                ),
+                selectedNodeId = "n1",
+                selectedNodeName = "5090 Desktop",
+                selectedModelName = "qwen2.5-32b-instruct",
+            ),
+            promptDraft = "",
+            snackbarHostState = remember { SnackbarHostState() },
+            onPromptChange = {},
+            onOpenDrawer = {},
+            onOpenNodePicker = {},
+            onNewChat = {},
+            onSend = {},
+            onStop = {},
+            onRetryMessage = {},
+            onManageServers = {},
+        )
+    }
+}
+
+@Composable
+private fun QueuedFollowUpBanner(
+    queued: QueuedFollowUp,
+    isStreaming: Boolean,
+    onSteerNow: () -> Unit,
+    onEdit: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ScheduleSend,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Text(
+                    text = if (isStreaming) {
+                        "Queued next: \"${queued.text}\""
+                    } else {
+                        "Ready to send: \"${queued.text}\""
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Discard queued message",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onEdit,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("Edit", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onSteerNow,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (isStreaming) "Steer Now" else "Send Now",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingSteerActionsBar(
+    onQueueNext: () -> Unit,
+    onStopAndSteer: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilledTonalButton(
+            onClick = onQueueNext,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ScheduleSend,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Queue next", style = MaterialTheme.typography.labelMedium)
+        }
+        Button(
+            onClick = onStopAndSteer,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FastForward,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Stop & Steer", style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@Preview(name = "Chat - Streaming Queue & Steer (Dark)", showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+fun ChatScreenStreamingSteerPreview() {
+    val sampleMessages = listOf(
+        ChatMessage(
+            id = "m1",
+            sessionId = "s_steer",
+            role = MessageRole.USER,
+            content = "Draft a docker-compose file for Ollama and Open WebUI.",
+            orderIndex = 0,
+        ),
+        ChatMessage(
+            id = "m2",
+            sessionId = "s_steer",
+            role = MessageRole.ASSISTANT,
+            content = "Sure! Here is a clean `docker-compose.yml` setup starting with the Ollama service...",
+            activityLog = listOf("Checking existing compose template"),
+            status = MessageStatus.STREAMING,
+            orderIndex = 1,
+        ),
+    )
+    LanlineTheme(darkTheme = true) {
+        ChatScreenContent(
+            uiState = ChatUiState(
+                nodes = previewNodes,
+                nodeHealthByNodeId = mapOf(
+                    "n2" to NodeHealth(status = NodeReachability.ONLINE, checkedAtMs = 1L, latencyMs = 22L),
+                ),
+                activeSessionId = "s_steer",
+                messages = sampleMessages,
+                selectedNodeId = "n2",
+                selectedNodeName = "Mac Mini Hermes",
+                selectedModelName = "hermes-agent",
+                isStreaming = true,
+                activeStreamsBySessionId = mapOf(
+                    "s_steer" to ActiveStreamOverlay(
+                        sessionId = "s_steer",
+                        sessionTitle = "Docker Compose Setup",
+                        nodeName = "Mac Mini Hermes",
+                        messageId = "m2",
+                        content = sampleMessages[1].content,
+                        reasoningContent = "",
+                        activityLog = sampleMessages[1].activityLog,
+                        thinkingDurationMs = null,
+                        workingLabel = "Using terminal\u2026",
+                    ),
+                    "s_other" to ActiveStreamOverlay(
+                        sessionId = "s_other",
+                        sessionTitle = "Summarize NAS logs",
+                        nodeName = "5090 Desktop",
+                        messageId = "m9",
+                        content = "",
+                        reasoningContent = "",
+                        activityLog = emptyList(),
+                        thinkingDurationMs = null,
+                        workingLabel = "Thinking\u2026",
+                    ),
+                ),
+                queuedFollowUp = QueuedFollowUp(
+                    sessionId = "s_steer",
+                    text = "Also expose port 11434 only on Tailscale, not 0.0.0.0",
+                ),
+                workingStatusLabel = "Using terminal\u2026",
+            ),
+            promptDraft = "Actually use Podman quadlets instead of Docker Compose",
             snackbarHostState = remember { SnackbarHostState() },
             onPromptChange = {},
             onOpenDrawer = {},

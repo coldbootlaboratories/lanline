@@ -38,26 +38,29 @@ class ReplyStreamService : Service() {
         }
 
         if (intent?.action == ReplyNotificationHelper.ACTION_STOP_STREAM) {
-            container.chatStreamCoordinator.stopStream()
+            container.chatStreamCoordinator.stopAllStreams()
             stopSelfSafely()
             return START_NOT_STICKY
         }
 
-        val current = container.chatStreamCoordinator.activeStream.value
-        val sessionId = intent?.getStringExtra(EXTRA_SESSION_ID) ?: current?.sessionId
+        val activeList = container.chatStreamCoordinator.activeStreams.value.values.toList()
+        val primary = activeList.lastOrNull()
+        val sessionId = intent?.getStringExtra(EXTRA_SESSION_ID) ?: primary?.sessionId
         val sessionTitle = intent?.getStringExtra(EXTRA_SESSION_TITLE)
-            ?: current?.sessionTitle
+            ?: primary?.sessionTitle
             ?: "LANline"
         val nodeName = intent?.getStringExtra(EXTRA_NODE_NAME)
-            ?: current?.nodeName
+            ?: primary?.nodeName
             ?: "Server"
 
         val notification = container.replyNotificationHelper.buildOngoingNotification(
-            sessionId = sessionId,
+            sessionId = if (activeList.size > 1) null else sessionId,
             sessionTitle = sessionTitle,
             nodeName = nodeName,
-            workingLabel = current?.workingLabel,
-            contentChars = current?.content?.length ?: 0,
+            workingLabel = primary?.workingLabel,
+            contentChars = primary?.content?.length ?: 0,
+            activeStreamCount = activeList.size.coerceAtLeast(1),
+            activeNodeNames = activeList.map { it.nodeName },
         )
 
         val foregroundStarted = runCatching {

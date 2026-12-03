@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.lanline.app.data.local.AttachmentStorageManager
 import com.lanline.app.data.local.UserPreferences
 import com.lanline.app.data.local.UserPrefsStore
+import com.lanline.app.data.network.NodeWakeManager
+import com.lanline.app.data.network.NodeWakeProgress
 import com.lanline.app.data.repository.ActiveStreamOverlay
 import com.lanline.app.data.repository.ChatRepository
 import com.lanline.app.data.repository.ChatStreamCoordinator
@@ -28,19 +30,27 @@ import com.lanline.app.domain.model.GenerationSettings
 import com.lanline.app.domain.model.LanlineThemePack
 import com.lanline.app.domain.model.MessageRole
 import com.lanline.app.domain.model.MessageStatus
+import com.lanline.app.domain.model.ModelRuntimeInfo
 import com.lanline.app.domain.model.NodeHealth
+import com.lanline.app.domain.model.NodeReachability
 import com.lanline.app.domain.model.PromptShortcut
+import com.lanline.app.domain.model.QueuedFollowUp
 import com.lanline.app.domain.model.ResolvedGenerationSettings
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.model.Win98EasterEggTapTracker
+import com.lanline.app.domain.util.ChatDraftStore
 import com.lanline.app.domain.util.ChatMarkdownExporter
+import com.lanline.app.domain.util.ConversationContextSummary
 import com.lanline.app.domain.util.IncomingSharePayload
+import com.lanline.app.domain.util.ReplyStatsFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -48,6 +58,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class PendingIncomingShare(
     val id: String,
@@ -72,6 +83,8 @@ data class ChatUiState(
     val nodes: List<ServerNode> = emptyList(),
     val activeRouteByNodeId: Map<String, ActiveRoute> = emptyMap(),
     val nodeHealthByNodeId: Map<String, NodeHealth> = emptyMap(),
+    val modelRuntimeByNodeId: Map<String, Map<String, ModelRuntimeInfo>> = emptyMap(),
+    val wakeProgressByNodeId: Map<String, NodeWakeProgress> = emptyMap(),
     val activeSessionId: String? = null,
     val activeSessionTitle: String? = null,
     val messages: List<ChatMessage> = emptyList(),
@@ -82,11 +95,13 @@ data class ChatUiState(
     val pendingDraftTextUpdate: PendingDraftTextUpdate? = null,
     val chatTuningOverrides: GenerationSettings = GenerationSettings(),
     val resolvedGenerationSettings: ResolvedGenerationSettings = ResolvedGenerationSettings(),
+    val contextSummary: ConversationContextSummary = ConversationContextSummary(),
     val selectedNodeId: String? = null,
     val selectedNodeName: String? = null,
     val selectedModelName: String? = null,
     val isStreaming: Boolean = false,
-    val activeStreamingSessionId: String? = null,
+    val activeStreamsBySessionId: Map<String, ActiveStreamOverlay> = emptyMap(),
+    val queuedFollowUp: QueuedFollowUp? = null,
     val workingStatusLabel: String? = null,
     val refreshingNodeIds: Set<String> = emptySet(),
     val pickerErrorByNodeId: Map<String, String> = emptyMap(),
@@ -98,6 +113,8 @@ data class ChatUiState(
     val themePackEntitlement: ThemePackEntitlementState = ThemePackEntitlementState(),
     val notifyOnBackgroundComplete: Boolean = true,
     val hasPromptedNotifications: Boolean = false,
+    val assistantStartsHandsFreeVoice: Boolean = true,
+    val hasLoadedInitialData: Boolean = false,
     val snackbarMessage: String? = null,
 ) {
     val activeNode: ServerNode?
@@ -109,8 +126,20 @@ data class ChatUiState(
     val selectedNodeHealth: NodeHealth
         get() = selectedNodeId?.let { nodeHealthByNodeId[it] } ?: NodeHealth()
 
+    val selectedNodeWakeProgress: NodeWakeProgress?
+        get() = selectedNodeId?.let { wakeProgressByNodeId[it] }
+
+    val otherActiveStreamCount: Int
+        get() = activeStreamsBySessionId.keys.count { it != activeSessionId }
+
+    val activeStreamingSessionId: String?
+        get() = activeStreamsBySessionId.keys.firstOrNull()
+
     val canSend: Boolean
         get() = !isStreaming && !isProcessingAttachments && activeNode != null && !selectedModelName.isNullOrBlank()
+
+    val canQueueOrSteer: Boolean
+        get() = isStreaming && activeSessionId != null && activeNode != null && !selectedModelName.isNullOrBlank()
 
     val hasActiveTuning: Boolean
         get() = resolvedGenerationSettings.hasAnyValue
@@ -124,11 +153,12 @@ private data class SelectionOverride(
     val modelName: String?,
 )
 
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class ChatViewModel(
     private val chatRepository: ChatRepository,
     private val nodeRepository: NodeRepository,
     private val nodeHealthMonitor: NodeHealthMonitor,
+    private val nodeWakeManager: NodeWakeManager,
     private val promptShortcutRepository: PromptShortcutRepository,
     private val themeRepository: ThemeRepository,
     private val themePackEntitlementManager: ThemePackEntitlementManager,
@@ -152,14 +182,29 @@ class ChatViewModel(
 
     private var lastHandledShareId: String? = null
     private val easterEggTapTracker = Win98EasterEggTapTracker()
+    private val isSubmittingStream = AtomicBoolean(false)
+    private var stagedExportMarkdown: String? = null
+    private val draftStore = ChatDraftStore()
+
+    fun getDraft(sessionId: String?): String = draftStore.get(sessionId)
+
+    fun saveDraft(sessionId: String?, text: String) {
+        draftStore.set(sessionId, text)
+    }
+
+    fun clearDraft(sessionId: String?) {
+        draftStore.clear(sessionId)
+    }
 
     private val activeSessionMessages = activeSessionId.flatMapLatest { id ->
         if (id == null) flowOf(emptyList()) else chatRepository.observeMessages(id)
     }
 
-    private val filteredSessions = searchQuery.flatMapLatest { query ->
-        chatRepository.searchSessions(query)
-    }
+    private val filteredSessions = searchQuery
+        .debounce { query -> if (query.isBlank()) 0L else 180L }
+        .flatMapLatest { query ->
+            chatRepository.searchSessions(query)
+        }
 
     private val sessionSearchFlow = combine(
         chatRepository.sessions,
@@ -189,12 +234,12 @@ class ChatViewModel(
 
     private val transientFlow = combine(
         selectionOverride,
-        streamCoordinator.activeStream,
+        streamCoordinator.activeStreams,
         refreshingNodeIds,
         pickerErrors,
         snackbarMessage,
-    ) { overrideSel, overlay, refreshing, errors, snackbar ->
-        TransientSnapshot(overrideSel, overlay, refreshing, errors, snackbar)
+    ) { overrideSel, activeStreams, refreshing, errors, snackbar ->
+        TransientSnapshot(overrideSel, activeStreams, refreshing, errors, snackbar)
     }
 
     private val composerAuxFlow = combine(
@@ -217,32 +262,54 @@ class ChatViewModel(
         ShareUiSnapshot(incoming, draftUpdate, customThemes, entitlement, nodeHealth)
     }
 
+    private val nodeRuntimeAndWakeFlow = combine(
+        nodeRepository.modelRuntimeByNodeId,
+        nodeWakeManager.wakeProgressByNodeId,
+        streamCoordinator.queuedFollowUps,
+    ) { runtime, wake, queued ->
+        Triple(runtime, wake, queued)
+    }
+
     val uiState: StateFlow<ChatUiState> = combine(
         baseDataFlow,
         transientFlow,
         composerAuxFlow,
         shareUiFlow,
-    ) { base, transient, aux, shareUi ->
+        nodeRuntimeAndWakeFlow,
+    ) { base, transient, aux, shareUi, (modelRuntimeByNodeId, wakeProgressByNodeId, queuedFollowUps) ->
         val (resolvedNode, resolvedModel) = resolveEffectiveSelection(
             nodes = base.nodes,
             overrideSelection = transient.selectionOverride,
             prefs = base.prefs,
         )
 
+        val currentOverlay = base.activeSessionId?.let { transient.activeStreams[it] }
         val mergedMessages = mergeStreamingOverlay(
             sessionId = base.activeSessionId,
             dbMessages = base.messages,
-            overlay = transient.streamingOverlay,
+            overlay = currentOverlay,
         )
 
         val currentSession = base.sessionSearch.allSessions.firstOrNull { it.id == base.activeSessionId }
-        val isStreamingCurrent = transient.streamingOverlay != null &&
-            transient.streamingOverlay.sessionId == base.activeSessionId
+        val isStreamingCurrent = currentOverlay != null
+        val currentQueuedFollowUp = base.activeSessionId?.let { queuedFollowUps[it] }
 
         val effectiveOverrides = currentSession?.tuningOverrides ?: aux.draftTuningOverrides
         val resolvedTuning = ResolvedGenerationSettings.resolve(
             node = resolvedNode,
             chatOverrides = effectiveOverrides,
+        )
+        val selectedModelRuntime = if (resolvedNode != null && !resolvedModel.isNullOrBlank()) {
+            modelRuntimeByNodeId[resolvedNode.id]?.get(resolvedModel)
+        } else {
+            null
+        }
+        val contextSummary = ReplyStatsFormatter.estimateConversationContext(
+            messages = mergedMessages,
+            systemPrompt = resolvedTuning.systemPrompt,
+            pendingAttachments = aux.pendingAttachments,
+            contextWindowTokens = selectedModelRuntime?.effectiveContextLength,
+            isLoadedContextWindow = selectedModelRuntime?.isLoadedContextExact == true,
         )
 
         val resolvedActiveTheme = ThemeEntitlementPolicy.resolveActiveTheme(
@@ -263,6 +330,8 @@ class ChatViewModel(
             nodes = base.nodes,
             activeRouteByNodeId = aux.activeRoutes,
             nodeHealthByNodeId = shareUi.nodeHealthByNodeId,
+            modelRuntimeByNodeId = modelRuntimeByNodeId,
+            wakeProgressByNodeId = wakeProgressByNodeId,
             activeSessionId = base.activeSessionId,
             activeSessionTitle = currentSession?.title,
             messages = mergedMessages,
@@ -273,12 +342,14 @@ class ChatViewModel(
             pendingDraftTextUpdate = shareUi.pendingDraftTextUpdate,
             chatTuningOverrides = effectiveOverrides,
             resolvedGenerationSettings = resolvedTuning,
+            contextSummary = contextSummary,
             selectedNodeId = resolvedNode?.id,
             selectedNodeName = resolvedNode?.name,
             selectedModelName = resolvedModel,
             isStreaming = isStreamingCurrent,
-            activeStreamingSessionId = transient.streamingOverlay?.sessionId,
-            workingStatusLabel = if (isStreamingCurrent) transient.streamingOverlay?.workingLabel else null,
+            activeStreamsBySessionId = transient.activeStreams,
+            queuedFollowUp = currentQueuedFollowUp,
+            workingStatusLabel = if (isStreamingCurrent) currentOverlay?.workingLabel else null,
             refreshingNodeIds = transient.refreshingNodeIds,
             pickerErrorByNodeId = transient.pickerErrors,
             useDynamicColor = base.prefs.useDynamicColor,
@@ -289,6 +360,8 @@ class ChatViewModel(
             themePackEntitlement = shareUi.themePackEntitlement,
             notifyOnBackgroundComplete = base.prefs.notifyOnBackgroundComplete,
             hasPromptedNotifications = base.prefs.hasPromptedNotifications,
+            assistantStartsHandsFreeVoice = base.prefs.assistantStartsHandsFreeVoice,
+            hasLoadedInitialData = true,
             snackbarMessage = transient.snackbarMessage,
         )
     }.stateIn(
@@ -576,6 +649,20 @@ class ChatViewModel(
         )
     }
 
+    fun stageExportMarkdown(markdown: String) {
+        stagedExportMarkdown = markdown
+    }
+
+    fun consumeStagedExportMarkdown(): String? {
+        val staged = stagedExportMarkdown
+        stagedExportMarkdown = null
+        return staged
+    }
+
+    fun clearStagedExportMarkdown() {
+        stagedExportMarkdown = null
+    }
+
     suspend fun buildExportMarkdown(
         sessionId: String,
         includeThinking: Boolean,
@@ -628,21 +715,61 @@ class ChatViewModel(
     }
 
     fun selectNodeAndModel(nodeId: String, modelName: String) {
+        val prevState = uiState.value
+        val switchedMidChat = prevState.activeSessionId != null &&
+            prevState.messages.isNotEmpty() &&
+            (prevState.selectedNodeId != nodeId || prevState.selectedModelName != modelName)
         selectionOverride.value = SelectionOverride(nodeId, modelName)
         viewModelScope.launch {
             userPrefsStore.setLastSelection(nodeId, modelName)
             val currentId = activeSessionId.value
-            if (currentId != null) {
-                val node = nodeRepository.getNode(nodeId)
-                if (node != null) {
-                    chatRepository.updateSessionEndpoint(currentId, node, modelName)
-                }
+            val node = nodeRepository.getNode(nodeId)
+            if (currentId != null && node != null) {
+                chatRepository.updateSessionEndpoint(currentId, node, modelName)
+            }
+            if (switchedMidChat && node != null) {
+                snackbarMessage.value = "Switched to ${node.name} \u00B7 $modelName \u2014 chat history kept"
             }
         }
     }
 
     fun refreshNodeHealthIfStale() {
         nodeHealthMonitor.pingAllIfStale()
+    }
+
+    fun wakeNode(node: ServerNode) {
+        nodeWakeManager.wakeNode(node)
+    }
+
+    fun cancelWakeNode(nodeId: String) {
+        nodeWakeManager.cancelWake(nodeId)
+    }
+
+    fun dismissWakeStatus(nodeId: String) {
+        nodeWakeManager.dismissWakeStatus(nodeId)
+    }
+
+    fun refreshModelRuntimeQuietly(nodeId: String) {
+        if (nodeId.isBlank()) return
+        viewModelScope.launch {
+            nodeRepository.refreshModelRuntimeQuietly(nodeId)
+        }
+    }
+
+    fun refreshOnlineNodesModelRuntime() {
+        val state = uiState.value
+        val onlineIds = state.nodes
+            .filter { node ->
+                val status = state.nodeHealthByNodeId[node.id]?.status
+                status == NodeReachability.ONLINE || status == null
+            }
+            .map { it.id }
+        if (onlineIds.isEmpty()) return
+        onlineIds.forEach { nodeId ->
+            viewModelScope.launch {
+                nodeRepository.refreshModelRuntimeQuietly(nodeId)
+            }
+        }
     }
 
     fun refreshNodeModels(nodeId: String) {
@@ -673,90 +800,156 @@ class ChatViewModel(
         }
     }
 
-    fun sendMessage(rawPrompt: String) {
+    /**
+     * Sends a one-tap continuation prompt when the latest assistant reply stopped early
+     * because it hit the server's max-token length limit.
+     */
+    fun continueTruncatedReply(): Boolean =
+        sendMessage(ReplyStatsFormatter.CONTINUE_PROMPT_TEXT)
+
+    fun queueFollowUpMessage(rawPrompt: String): Boolean {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty()) return false
+        val state = uiState.value
+        val sessionId = state.activeSessionId ?: return false
+        if (!state.isStreaming) return sendMessage(prompt)
+        val queued = streamCoordinator.queueFollowUp(
+            sessionId = sessionId,
+            rawText = prompt,
+            nodeId = state.selectedNodeId,
+            modelName = state.selectedModelName,
+        )
+        if (queued) {
+            snackbarMessage.value = "Queued — will send automatically when this reply finishes."
+        }
+        return queued
+    }
+
+    fun cancelQueuedFollowUp() {
+        val sessionId = activeSessionId.value ?: return
+        streamCoordinator.clearQueuedFollowUp(sessionId)
+    }
+
+    fun stopAndSteer(rawPrompt: String): Boolean {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty()) return false
+        val state = uiState.value
+        val sessionId = state.activeSessionId ?: return sendMessage(prompt)
+        val node = state.activeNode
+        val model = state.selectedModelName
+        if (node == null || model.isNullOrBlank()) {
+            snackbarMessage.value = "Select a server and model before steering."
+            return false
+        }
+        if (!state.isStreaming) return sendMessage(prompt)
+        return streamCoordinator.stopAndSteer(
+            sessionId = sessionId,
+            rawPrompt = prompt,
+            node = node,
+            model = model,
+        )
+    }
+
+    fun steerWithQueuedFollowUp(): Boolean {
+        val state = uiState.value
+        val queued = state.queuedFollowUp ?: return false
+        return if (state.isStreaming) {
+            stopAndSteer(queued.text)
+        } else {
+            cancelQueuedFollowUp()
+            sendMessage(queued.text)
+        }
+    }
+
+    /**
+     * Attempts to send [rawPrompt] (plus any pending attachments).
+     * Returns `true` only when the message is accepted so the UI never wipes unsent text
+     * if this chat is already replying or configuration is incomplete.
+     */
+    fun sendMessage(rawPrompt: String): Boolean {
         val prompt = rawPrompt.trim()
         val attachmentsToSend = pendingAttachments.value
-        if (prompt.isEmpty() && attachmentsToSend.isEmpty()) return
+        if (prompt.isEmpty() && attachmentsToSend.isEmpty()) return false
 
         val state = uiState.value
-        if (state.isStreaming || state.isProcessingAttachments) return
-
-        val otherStream = streamCoordinator.activeStream.value
-        if (otherStream != null && otherStream.sessionId != state.activeSessionId) {
-            snackbarMessage.value = "\"${otherStream.sessionTitle}\" is still replying. Open it to stop, or wait a moment."
-            return
+        if (state.isStreaming || state.isProcessingAttachments) return false
+        if (state.activeSessionId != null && streamCoordinator.isSessionStreaming(state.activeSessionId)) {
+            return false
         }
 
         val node = state.activeNode
         val model = state.selectedModelName
         if (node == null) {
             snackbarMessage.value = "Add a server in Server Nodes first."
-            return
+            return false
         }
         if (model.isNullOrBlank()) {
             snackbarMessage.value = "Pick a model from the top selector before sending."
-            return
+            return false
         }
+
+        if (!isSubmittingStream.compareAndSet(false, true)) return false
 
         // Clear composer attachments immediately so double-taps cannot resend them.
         clearPendingAttachments(deleteFiles = false)
 
         viewModelScope.launch {
-            val sessionId = state.activeSessionId ?: run {
-                val title = buildAutoTitle(prompt, attachmentsToSend)
-                val targetFolderId = draftFolderId.value?.takeIf { fid ->
-                    state.folders.any { it.id == fid }
+            try {
+                val sessionId = state.activeSessionId ?: run {
+                    val title = buildAutoTitle(prompt, attachmentsToSend)
+                    val targetFolderId = draftFolderId.value?.takeIf { fid ->
+                        state.folders.any { it.id == fid }
+                    }
+                    val created = chatRepository.createSession(
+                        title = title,
+                        node = node,
+                        modelName = model,
+                        tuningOverrides = draftTuningOverrides.value,
+                        folderId = targetFolderId,
+                    )
+                    draftTuningOverrides.value = GenerationSettings()
+                    draftFolderId.value = null
+                    activeSessionId.value = created.id
+                    created.id
                 }
-                val created = chatRepository.createSession(
-                    title = title,
-                    node = node,
-                    modelName = model,
-                    tuningOverrides = draftTuningOverrides.value,
-                    folderId = targetFolderId,
+
+                // Ensure session endpoint matches the active node/model if changed mid-chat.
+                if (state.activeSessionId != null) {
+                    chatRepository.updateSessionEndpoint(sessionId, node, model)
+                }
+
+                userPrefsStore.setLastSelection(node.id, model)
+                chatRepository.addUserMessage(
+                    sessionId = sessionId,
+                    content = prompt,
+                    attachments = attachmentsToSend,
                 )
-                draftTuningOverrides.value = GenerationSettings()
-                draftFolderId.value = null
-                activeSessionId.value = created.id
-                created.id
+                val session = chatRepository.getSession(sessionId)
+                val effectiveSettings = ResolvedGenerationSettings.resolve(
+                    node = node,
+                    chatOverrides = session?.tuningOverrides,
+                )
+                val history = chatRepository.getMessages(sessionId)
+                streamCoordinator.startStream(
+                    sessionId = sessionId,
+                    sessionTitle = session?.title ?: "LANline Chat",
+                    node = node,
+                    model = model,
+                    history = history,
+                    generationSettings = effectiveSettings,
+                )
+            } finally {
+                isSubmittingStream.set(false)
             }
-
-            // Ensure session endpoint matches the active node/model if changed mid-chat.
-            if (state.activeSessionId != null) {
-                chatRepository.updateSessionEndpoint(sessionId, node, model)
-            }
-
-            userPrefsStore.setLastSelection(node.id, model)
-            chatRepository.addUserMessage(
-                sessionId = sessionId,
-                content = prompt,
-                attachments = attachmentsToSend,
-            )
-            val session = chatRepository.getSession(sessionId)
-            val effectiveSettings = ResolvedGenerationSettings.resolve(
-                node = node,
-                chatOverrides = session?.tuningOverrides,
-            )
-            val history = chatRepository.getMessages(sessionId)
-            streamCoordinator.startStream(
-                sessionId = sessionId,
-                sessionTitle = session?.title ?: "LANline Chat",
-                node = node,
-                model = model,
-                history = history,
-                generationSettings = effectiveSettings,
-            )
         }
+        return true
     }
 
     fun retryAssistantMessage(assistantMessageId: String) {
         val state = uiState.value
         if (state.isStreaming) return
         val sessionId = state.activeSessionId ?: return
-        val otherStream = streamCoordinator.activeStream.value
-        if (otherStream != null && otherStream.sessionId != sessionId) {
-            snackbarMessage.value = "\"${otherStream.sessionTitle}\" is still replying. Open it to stop, or wait a moment."
-            return
-        }
+        if (streamCoordinator.isSessionStreaming(sessionId)) return
         val node = state.activeNode
         val model = state.selectedModelName
 
@@ -765,28 +958,34 @@ class ChatViewModel(
             return
         }
 
+        if (!isSubmittingStream.compareAndSet(false, true)) return
+
         viewModelScope.launch {
-            val removed = chatRepository.deleteMessageAndFollowing(sessionId, assistantMessageId)
-            if (!removed) {
-                chatRepository.deleteMessage(assistantMessageId)
+            try {
+                val removed = chatRepository.deleteMessageAndFollowing(sessionId, assistantMessageId)
+                if (!removed) {
+                    chatRepository.deleteMessage(assistantMessageId)
+                }
+                chatRepository.updateSessionEndpoint(sessionId, node, model)
+                userPrefsStore.setLastSelection(node.id, model)
+                val session = chatRepository.getSession(sessionId)
+                val effectiveSettings = ResolvedGenerationSettings.resolve(
+                    node = node,
+                    chatOverrides = session?.tuningOverrides,
+                )
+                val history = chatRepository.getMessages(sessionId)
+                if (history.none { it.role == MessageRole.USER }) return@launch
+                streamCoordinator.startStream(
+                    sessionId = sessionId,
+                    sessionTitle = session?.title ?: "LANline Chat",
+                    node = node,
+                    model = model,
+                    history = history,
+                    generationSettings = effectiveSettings,
+                )
+            } finally {
+                isSubmittingStream.set(false)
             }
-            chatRepository.updateSessionEndpoint(sessionId, node, model)
-            userPrefsStore.setLastSelection(node.id, model)
-            val session = chatRepository.getSession(sessionId)
-            val effectiveSettings = ResolvedGenerationSettings.resolve(
-                node = node,
-                chatOverrides = session?.tuningOverrides,
-            )
-            val history = chatRepository.getMessages(sessionId)
-            if (history.none { it.role == MessageRole.USER }) return@launch
-            streamCoordinator.startStream(
-                sessionId = sessionId,
-                sessionTitle = session?.title ?: "LANline Chat",
-                node = node,
-                model = model,
-                history = history,
-                generationSettings = effectiveSettings,
-            )
         }
     }
 
@@ -795,11 +994,7 @@ class ChatViewModel(
         val state = uiState.value
         if (state.isStreaming) return
         val sessionId = state.activeSessionId ?: return
-        val otherStream = streamCoordinator.activeStream.value
-        if (otherStream != null && otherStream.sessionId != sessionId) {
-            snackbarMessage.value = "\"${otherStream.sessionTitle}\" is still replying. Open it to stop, or wait a moment."
-            return
-        }
+        if (streamCoordinator.isSessionStreaming(sessionId)) return
         val node = state.activeNode
         val model = state.selectedModelName
 
@@ -808,29 +1003,35 @@ class ChatViewModel(
             return
         }
 
+        if (!isSubmittingStream.compareAndSet(false, true)) return
+
         viewModelScope.launch {
-            val updated = chatRepository.editUserMessageAndTrimAfter(
-                sessionId = sessionId,
-                messageId = userMessageId,
-                newContent = newContent,
-            )
-            if (!updated) return@launch
-            chatRepository.updateSessionEndpoint(sessionId, node, model)
-            userPrefsStore.setLastSelection(node.id, model)
-            val session = chatRepository.getSession(sessionId)
-            val effectiveSettings = ResolvedGenerationSettings.resolve(
-                node = node,
-                chatOverrides = session?.tuningOverrides,
-            )
-            val history = chatRepository.getMessages(sessionId)
-            streamCoordinator.startStream(
-                sessionId = sessionId,
-                sessionTitle = session?.title ?: "LANline Chat",
-                node = node,
-                model = model,
-                history = history,
-                generationSettings = effectiveSettings,
-            )
+            try {
+                val updated = chatRepository.editUserMessageAndTrimAfter(
+                    sessionId = sessionId,
+                    messageId = userMessageId,
+                    newContent = newContent,
+                )
+                if (!updated) return@launch
+                chatRepository.updateSessionEndpoint(sessionId, node, model)
+                userPrefsStore.setLastSelection(node.id, model)
+                val session = chatRepository.getSession(sessionId)
+                val effectiveSettings = ResolvedGenerationSettings.resolve(
+                    node = node,
+                    chatOverrides = session?.tuningOverrides,
+                )
+                val history = chatRepository.getMessages(sessionId)
+                streamCoordinator.startStream(
+                    sessionId = sessionId,
+                    sessionTitle = session?.title ?: "LANline Chat",
+                    node = node,
+                    model = model,
+                    history = history,
+                    generationSettings = effectiveSettings,
+                )
+            } finally {
+                isSubmittingStream.set(false)
+            }
         }
     }
 
@@ -885,12 +1086,12 @@ class ChatViewModel(
     }
 
     fun stopGeneration() {
-        val currentSessionId = activeSessionId.value
-        if (currentSessionId != null) {
-            streamCoordinator.stopStreamIfSession(currentSessionId)
-        } else {
-            streamCoordinator.stopStream()
-        }
+        val currentSessionId = activeSessionId.value ?: return
+        streamCoordinator.stopStream(currentSessionId)
+    }
+
+    fun stopStreamForSession(sessionId: String) {
+        streamCoordinator.stopStream(sessionId)
     }
 
     fun renameSession(sessionId: String, newTitle: String) {
@@ -975,6 +1176,7 @@ class ChatViewModel(
     }
 
     fun deleteSession(sessionId: String) {
+        draftStore.removeSession(sessionId)
         streamCoordinator.stopStreamIfSession(sessionId)
         streamCoordinator.clearNotificationForSession(sessionId)
         if (activeSessionId.value == sessionId) {
@@ -1223,7 +1425,7 @@ class ChatViewModel(
 
     private data class TransientSnapshot(
         val selectionOverride: SelectionOverride?,
-        val streamingOverlay: ActiveStreamOverlay?,
+        val activeStreams: Map<String, ActiveStreamOverlay>,
         val refreshingNodeIds: Set<String>,
         val pickerErrors: Map<String, String>,
         val snackbarMessage: String?,
@@ -1253,6 +1455,7 @@ class ChatViewModel(
             chatRepository: ChatRepository,
             nodeRepository: NodeRepository,
             nodeHealthMonitor: NodeHealthMonitor,
+            nodeWakeManager: NodeWakeManager,
             promptShortcutRepository: PromptShortcutRepository,
             themeRepository: ThemeRepository,
             themePackEntitlementManager: ThemePackEntitlementManager,
@@ -1266,6 +1469,7 @@ class ChatViewModel(
                     chatRepository = chatRepository,
                     nodeRepository = nodeRepository,
                     nodeHealthMonitor = nodeHealthMonitor,
+                    nodeWakeManager = nodeWakeManager,
                     promptShortcutRepository = promptShortcutRepository,
                     themeRepository = themeRepository,
                     themePackEntitlementManager = themePackEntitlementManager,

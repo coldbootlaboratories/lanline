@@ -7,7 +7,11 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import kotlin.math.roundToInt
 
 object OpenAiJson {
     val instance: Json = Json {
@@ -15,6 +19,27 @@ object OpenAiJson {
         isLenient = true
         explicitNulls = false
         encodeDefaults = true
+    }
+
+    /**
+     * Safely parses a positive integer from lenient JSON metadata (integers, numeric strings,
+     * or whole floats) and returns `null` for objects, arrays, booleans, or non-numeric values
+     * so unexpected backend metadata never breaks model discovery.
+     */
+    fun parseFlexiblePositiveInt(element: JsonElement?): Int? {
+        val primitive = element as? JsonPrimitive ?: return null
+        val direct = primitive.intOrNull
+        if (direct != null) return direct.takeIf { it > 0 }
+        val asDouble = primitive.doubleOrNull
+        if (asDouble != null && asDouble.isFinite() && asDouble >= 1.0 && asDouble <= Int.MAX_VALUE) {
+            return asDouble.roundToInt().takeIf { it > 0 }
+        }
+        val text = primitive.contentOrNull?.trim().orEmpty()
+        return text.toIntOrNull()?.takeIf { it > 0 }
+            ?: text.toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it >= 1.0 && it <= Int.MAX_VALUE }
+                ?.roundToInt()
+                ?.takeIf { it > 0 }
     }
 }
 
@@ -26,6 +51,27 @@ data class ModelsResponseDto(
 @Serializable
 data class ModelItemDto(
     @SerialName("id") val id: String = "",
+    @SerialName("context_length") val contextLength: JsonElement? = null,
+    @SerialName("max_context_length") val maxContextLength: JsonElement? = null,
+) {
+    fun parsedContextLength(): Int? =
+        OpenAiJson.parseFlexiblePositiveInt(maxContextLength)
+            ?: OpenAiJson.parseFlexiblePositiveInt(contextLength)
+}
+
+@Serializable
+data class LmStudioModelsResponseDto(
+    @SerialName("data") val data: List<LmStudioModelItemDto> = emptyList(),
+)
+
+@Serializable
+data class LmStudioModelItemDto(
+    @SerialName("id") val id: String = "",
+    @SerialName("type") val type: String? = null,
+    @SerialName("state") val state: String? = null,
+    @SerialName("quantization") val quantization: String? = null,
+    @SerialName("max_context_length") val maxContextLength: JsonElement? = null,
+    @SerialName("loaded_context_length") val loadedContextLength: JsonElement? = null,
 )
 
 @Serializable

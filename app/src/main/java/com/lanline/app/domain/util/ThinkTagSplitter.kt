@@ -126,10 +126,14 @@ class ThinkTagSplitter {
                     flushLeadingWhitespace(contentOut)
                     trimLeadingAfterClose = false
                     if (ch == '<') {
-                        // Emit everything before the new `<` and start fresh tag matching.
+                        // Emit everything before the new `<`.
                         contentOut.append(pendingTag, 0, pendingTag.length - 1)
                         pendingTag.clear()
-                        pendingTag.append('<')
+                        if (contentOut.isEmpty() && !hasEmittedContent) {
+                            pendingTag.append('<')
+                        } else {
+                            contentOut.append('<')
+                        }
                     } else {
                         contentOut.append(pendingTag)
                         pendingTag.clear()
@@ -142,7 +146,7 @@ class ThinkTagSplitter {
             return
         }
 
-        if (ch == '<') {
+        if (!hasEmittedContent && ch == '<') {
             pendingTag.append('<')
             return
         }

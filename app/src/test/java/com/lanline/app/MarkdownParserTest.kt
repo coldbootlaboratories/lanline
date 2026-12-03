@@ -1,11 +1,14 @@
 package com.lanline.app
 
+import com.lanline.app.ui.chat.BulletItem
 import com.lanline.app.ui.chat.InlineSpan
 import com.lanline.app.ui.chat.MarkdownBlock
 import com.lanline.app.ui.chat.MarkdownParser
 import com.lanline.app.ui.chat.NumberedItem
+import com.lanline.app.ui.chat.TableAlignment
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,16 +32,92 @@ class MarkdownParserTest {
             listOf(
                 MarkdownBlock.Heading(level = 2, text = "Quick Guide"),
                 MarkdownBlock.Paragraph("Intro paragraph here."),
-                MarkdownBlock.BulletList(listOf("First bullet", "Second bullet")),
+                MarkdownBlock.BulletList(
+                    listOf(
+                        BulletItem("First bullet", indentLevel = 0),
+                        BulletItem("Second bullet", indentLevel = 0),
+                    ),
+                ),
                 MarkdownBlock.NumberedList(
                     listOf(
-                        NumberedItem("1", "Step one"),
-                        NumberedItem("2", "Step two"),
+                        NumberedItem("1", "Step one", indentLevel = 0),
+                        NumberedItem("2", "Step two", indentLevel = 0),
                     ),
                 ),
             ),
             blocks,
         )
+    }
+
+    @Test
+    fun `parses nested bullet and numbered list indentation levels`() {
+        val md = """
+            - Top item
+              - Child item
+                - Grandchild item
+            - Back to top
+
+            1. Outer step
+              1. Inner step
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parseBlocks(md)
+        assertEquals(
+            listOf(
+                MarkdownBlock.BulletList(
+                    listOf(
+                        BulletItem("Top item", indentLevel = 0),
+                        BulletItem("Child item", indentLevel = 1),
+                        BulletItem("Grandchild item", indentLevel = 2),
+                        BulletItem("Back to top", indentLevel = 0),
+                    ),
+                ),
+                MarkdownBlock.NumberedList(
+                    listOf(
+                        NumberedItem("1", "Outer step", indentLevel = 0),
+                        NumberedItem("1", "Inner step", indentLevel = 1),
+                    ),
+                ),
+            ),
+            blocks,
+        )
+    }
+
+    @Test
+    fun `parses GFM pipe tables with alignments, escaped pipes, and partial streaming rows`() {
+        val md = """
+            | Model | Speed | Notes |
+            | :--- | :---: | ---: |
+            | Qwen 2.5 | 45 tok/s | Fast \| crisp |
+            | DeepSeek R1 | 28 tok/s
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parseBlocks(md)
+        assertEquals(1, blocks.size)
+        val table = blocks.single() as MarkdownBlock.Table
+        assertEquals(listOf("Model", "Speed", "Notes"), table.headers)
+        assertEquals(
+            listOf(TableAlignment.LEFT, TableAlignment.CENTER, TableAlignment.RIGHT),
+            table.alignments,
+        )
+        assertEquals(
+            listOf(
+                listOf("Qwen 2.5", "45 tok/s", "Fast | crisp"),
+                listOf("DeepSeek R1", "28 tok/s", ""),
+            ),
+            table.rows,
+        )
+    }
+
+    @Test
+    fun `sanitizes clickable URLs to allow only safe web and mailto schemes`() {
+        assertEquals("https://example.com/docs", MarkdownParser.sanitizeClickableUrl("https://example.com/docs"))
+        assertEquals("http://192.168.1.10:1234", MarkdownParser.sanitizeClickableUrl("  http://192.168.1.10:1234  "))
+        assertEquals("mailto:d@coldbootlabs.dev", MarkdownParser.sanitizeClickableUrl("mailto:d@coldbootlabs.dev"))
+        assertNull(MarkdownParser.sanitizeClickableUrl("javascript:alert(1)"))
+        assertNull(MarkdownParser.sanitizeClickableUrl("file:///etc/passwd"))
+        assertNull(MarkdownParser.sanitizeClickableUrl("intent://foo#Intent;end"))
+        assertNull(MarkdownParser.sanitizeClickableUrl("   "))
     }
 
     @Test

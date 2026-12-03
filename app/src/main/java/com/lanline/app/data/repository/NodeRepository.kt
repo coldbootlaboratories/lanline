@@ -8,15 +8,22 @@ import com.lanline.app.data.network.OpenAiApiClient
 import com.lanline.app.data.network.OpenAiJson
 import com.lanline.app.domain.model.ActiveRoute
 import com.lanline.app.domain.model.GenerationSettings
+import com.lanline.app.domain.model.ModelLoadState
+import com.lanline.app.domain.model.ModelRuntimeInfo
 import com.lanline.app.domain.model.RoutingMode
 import com.lanline.app.domain.model.ServerNode
+import com.lanline.app.domain.util.TailscaleAddressDetector
 import com.lanline.app.domain.util.UrlNormalizer
+import com.lanline.app.domain.util.WakeOnLanPacket
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import java.util.UUID
@@ -54,6 +61,43 @@ class NodeRepository(
 
     val activeRouteByNodeId: StateFlow<Map<String, ActiveRoute>> = apiClient.activeRouteByNodeId
 
+    private val _modelRuntimeByNodeId =
+        MutableStateFlow<Map<String, Map<String, ModelRuntimeInfo>>>(emptyMap())
+    val modelRuntimeByNodeId: StateFlow<Map<String, Map<String, ModelRuntimeInfo>>> =
+        _modelRuntimeByNodeId.asStateFlow()
+
+    fun getModelRuntimeInfo(nodeId: String, modelId: String): ModelRuntimeInfo? =
+        _modelRuntimeByNodeId.value[nodeId]?.get(modelId)
+
+    /**
+     * Optimistically marks [modelId] as [ModelLoadState.LOADED] once a real stream begins
+     * producing tokens, keeping LM Studio badges fresh without extra network traffic.
+     */
+    fun markModelLoadedOptimistically(nodeId: String, modelId: String) {
+        if (nodeId.isBlank() || modelId.isBlank()) return
+        _modelRuntimeByNodeId.update { current ->
+            val nodeMap = current[nodeId] ?: return@update current
+            val existing = nodeMap[modelId] ?: return@update current
+            if (existing.loadState == ModelLoadState.LOADED) return@update current
+            current + (nodeId to (nodeMap + (modelId to existing.copy(loadState = ModelLoadState.LOADED))))
+        }
+    }
+
+    /**
+     * Quietly probes optional LM Studio runtime metadata (`loaded` / `not-loaded` and context size)
+     * for [nodeId]. Non-LM-Studio servers safely return nothing.
+     */
+    suspend fun refreshModelRuntimeQuietly(nodeId: String) {
+        val node = getNode(nodeId) ?: return
+        val apiKey = apiKeyStore.getKey(nodeId)
+        val runtime = apiClient.probeModelRuntime(node, apiKey)
+        if (runtime.isNotEmpty()) {
+            _modelRuntimeByNodeId.update { current ->
+                current + (nodeId to runtime)
+            }
+        }
+    }
+
     val nodes: Flow<List<ServerNode>> = combine(
         serverNodeDao.observeAll(),
         apiKeyStore.storedKeyNodeIds,
@@ -78,6 +122,8 @@ class NodeRepository(
         defaultSystemPrompt: String? = null,
         defaultTemperature: Double? = null,
         defaultMaxTokens: Int? = null,
+        wakeMacAddress: String? = null,
+        wakeWebhookUrl: String? = null,
         apiKeyUpdate: ApiKeyUpdate,
         cachedModels: List<String>? = null,
         lastCheckedAt: Long? = null,
@@ -90,12 +136,19 @@ class NodeRepository(
             rawTailscaleUrl = rawTailscaleUrl,
             rawLocalWifiUrl = rawLocalWifiUrl,
         )
+        val effectiveRoutingMode = resolveEffectiveRoutingMode(
+            rawTailscaleUrl = rawTailscaleUrl,
+            rawLocalWifiUrl = rawLocalWifiUrl,
+            requestedMode = routingMode,
+        )
         val cleanName = name.trim().ifEmpty { UrlNormalizer.shortHostLabel(primaryUrl) }
         val normalizedDefaults = GenerationSettings(
             systemPrompt = defaultSystemPrompt,
             temperature = defaultTemperature,
             maxTokens = defaultMaxTokens,
         ).normalized()
+        val normalizedMac = WakeOnLanPacket.normalizeMacAddress(wakeMacAddress)
+        val normalizedWebhook = WakeOnLanPacket.normalizeWebhookUrl(wakeWebhookUrl)
 
         val finalModels = cachedModels ?: existing?.decodeModels().orEmpty()
         val finalCheckedAt = lastCheckedAt ?: existing?.lastCheckedAt
@@ -105,10 +158,12 @@ class NodeRepository(
             name = cleanName,
             baseUrl = primaryUrl,
             localWifiUrl = secondaryWifiUrl,
-            routingMode = routingMode.name,
+            routingMode = effectiveRoutingMode.name,
             defaultSystemPrompt = normalizedDefaults.systemPrompt,
             defaultTemperature = normalizedDefaults.temperature,
             defaultMaxTokens = normalizedDefaults.maxTokens,
+            wakeMacAddress = normalizedMac,
+            wakeWebhookUrl = normalizedWebhook,
             cachedModelsJson = encodeModels(finalModels),
             lastCheckedAt = finalCheckedAt,
             createdAt = existing?.createdAt ?: now,
@@ -234,12 +289,17 @@ class NodeRepository(
             rawTailscaleUrl = rawTailscaleUrl,
             rawLocalWifiUrl = rawLocalWifiUrl,
         )
+        val effectiveRoutingMode = resolveEffectiveRoutingMode(
+            rawTailscaleUrl = rawTailscaleUrl,
+            rawLocalWifiUrl = rawLocalWifiUrl,
+            requestedMode = routingMode,
+        )
         val probeNode = ServerNode(
             id = "probe",
             name = label,
             baseUrl = primaryUrl,
             localWifiUrl = secondaryWifiUrl,
-            routingMode = routingMode,
+            routingMode = effectiveRoutingMode,
         )
         return apiClient.fetchModelsWithRoute(probeNode, apiKey).map { res ->
             DualConnectionTestOutcome(
@@ -276,6 +336,13 @@ class NodeRepository(
                 activeRoute = fetch.activeRoute,
                 latencyMs = latencyMs,
             )
+            _modelRuntimeByNodeId.update { current ->
+                if (fetch.modelRuntimeById.isEmpty()) {
+                    current - nodeId
+                } else {
+                    current + (nodeId to fetch.modelRuntimeById)
+                }
+            }
             serverNodeDao.updateCachedModels(
                 id = nodeId,
                 modelsJson = encodeModels(fetch.models),
@@ -292,6 +359,7 @@ class NodeRepository(
     suspend fun deleteNode(nodeId: String) {
         serverNodeDao.deleteById(nodeId)
         apiKeyStore.deleteKey(nodeId)
+        _modelRuntimeByNodeId.update { it - nodeId }
     }
 
     private fun ServerNodeEntity.toDomain(hasApiKey: Boolean): ServerNode = ServerNode(
@@ -303,6 +371,8 @@ class NodeRepository(
         defaultSystemPrompt = defaultSystemPrompt,
         defaultTemperature = defaultTemperature,
         defaultMaxTokens = defaultMaxTokens,
+        wakeMacAddress = wakeMacAddress,
+        wakeWebhookUrl = wakeWebhookUrl,
         cachedModels = decodeModels(),
         hasApiKey = hasApiKey,
         lastCheckedAt = lastCheckedAt,
@@ -333,6 +403,49 @@ class NodeRepository(
                 ts != null -> ts to null
                 wifi != null -> wifi to null
                 else -> "" to null
+            }
+        }
+
+        /**
+         * Preserves explicit Tailscale intent when a user enters a short MagicDNS machine name
+         * (e.g. `desktop:1234`) or custom tailnet domain solely in the Tailscale Address box
+         * while leaving Routing Mode on [RoutingMode.AUTO].
+         */
+        internal fun resolveEffectiveRoutingMode(
+            rawTailscaleUrl: String,
+            rawLocalWifiUrl: String,
+            requestedMode: RoutingMode,
+        ): RoutingMode {
+            if (requestedMode != RoutingMode.AUTO) return requestedMode
+            val ts = rawTailscaleUrl.trim().takeIf { it.isNotEmpty() }
+                ?.let(UrlNormalizer::normalizeBaseUrl)
+            val wifi = rawLocalWifiUrl.trim().takeIf { it.isNotEmpty() }
+                ?.let(UrlNormalizer::normalizeBaseUrl)
+            return if (
+                ts != null &&
+                wifi == null &&
+                !TailscaleAddressDetector.isTailscaleAddress(ts) &&
+                !isPrivateLanIpAddress(ts)
+            ) {
+                RoutingMode.TAILSCALE
+            } else {
+                requestedMode
+            }
+        }
+
+        private fun isPrivateLanIpAddress(normalizedUrl: String): Boolean {
+            val host = runCatching { java.net.URI(normalizedUrl).host?.trim().orEmpty() }
+                .getOrDefault("")
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            val octets = parts.map { it.toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            return when {
+                octets[0] == 10 -> true
+                octets[0] == 127 -> true
+                octets[0] == 192 && octets[1] == 168 -> true
+                octets[0] == 172 && octets[1] in 16..31 -> true
+                else -> false
             }
         }
     }

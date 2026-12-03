@@ -25,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -51,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import com.lanline.app.domain.model.GenerationSettings
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.model.SystemPromptPresets
+import com.lanline.app.domain.util.ConversationContextSummary
+import com.lanline.app.domain.util.ReplyStatsFormatter
 import com.lanline.app.ui.theme.LanlineTheme
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -60,6 +63,7 @@ import kotlin.math.roundToInt
 fun ChatTuningSheet(
     activeNode: ServerNode?,
     chatOverrides: GenerationSettings,
+    contextSummary: ConversationContextSummary = ConversationContextSummary(),
     canExportChat: Boolean = false,
     onExportChat: () -> Unit = {},
     onApply: (GenerationSettings) -> Unit,
@@ -76,6 +80,7 @@ fun ChatTuningSheet(
         ChatTuningSheetContent(
             activeNode = activeNode,
             chatOverrides = chatOverrides,
+            contextSummary = contextSummary,
             canExportChat = canExportChat,
             onExportChat = {
                 onDismiss()
@@ -99,6 +104,7 @@ fun ChatTuningSheet(
 fun ChatTuningSheetContent(
     activeNode: ServerNode?,
     chatOverrides: GenerationSettings,
+    contextSummary: ConversationContextSummary = ConversationContextSummary(),
     canExportChat: Boolean = false,
     onExportChat: () -> Unit = {},
     onApply: (GenerationSettings) -> Unit,
@@ -185,6 +191,113 @@ fun ChatTuningSheetContent(
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (!contextSummary.isEmpty) {
+                val contextContainerColor = if (contextSummary.isLargeContext) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                }
+                val contextTitleColor = if (contextSummary.isLargeContext) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
+                val contextBodyColor = if (contextSummary.isLargeContext) {
+                    MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = contextContainerColor,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Conversation Context",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = contextTitleColor,
+                            )
+                            Text(
+                                text = ReplyStatsFormatter.formatContextSummaryLabel(contextSummary),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (contextSummary.isLargeContext) {
+                                    contextTitleColor
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                        val fillRatio = contextSummary.fillRatio
+                        if (fillRatio != null) {
+                            val barColor = when {
+                                fillRatio >= 0.90f -> MaterialTheme.colorScheme.error
+                                fillRatio >= 0.75f -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            LinearProgressIndicator(
+                                progress = { fillRatio },
+                                color = barColor,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                            )
+                        }
+                        val msgWord = if (contextSummary.messageCount == 1) "message" else "messages"
+                        val attPart = if (contextSummary.attachmentCount > 0) {
+                            val attWord = if (contextSummary.attachmentCount == 1) "attachment" else "attachments"
+                            " \u00B7 ${contextSummary.attachmentCount} $attWord"
+                        } else {
+                            ""
+                        }
+                        val sourceHint = buildString {
+                            append(
+                                if (contextSummary.isExactServerCount) {
+                                    "Reported by server"
+                                } else {
+                                    "Estimated from chat text"
+                                },
+                            )
+                            if (contextSummary.contextWindowTokens != null) {
+                                append(
+                                    if (contextSummary.isLoadedContextWindow) {
+                                        " \u00B7 Loaded window"
+                                    } else {
+                                        " \u00B7 Model max"
+                                    },
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${contextSummary.messageCount} $msgWord$attPart \u00B7 $sourceHint",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = contextBodyColor,
+                        )
+                        if (contextSummary.isLargeContext) {
+                            Text(
+                                text = if (contextSummary.contextWindowTokens != null) {
+                                    "This conversation is approaching the model's context limit. Start a new chat or branch if earlier details start dropping out."
+                                } else {
+                                    "This conversation is getting large and may exceed smaller local models' context windows. Consider starting a new chat or branching if replies lose earlier details."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = contextBodyColor,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Starter instruction presets
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
@@ -485,6 +598,14 @@ fun ChatTuningSheetPreviewDark() {
                     systemPrompt = SystemPromptPresets.all[1].prompt,
                     temperature = 0.4,
                     maxTokens = 2048,
+                ),
+                contextSummary = ConversationContextSummary(
+                    estimatedTokens = 11_420,
+                    isExactServerCount = true,
+                    messageCount = 12,
+                    attachmentCount = 1,
+                    contextWindowTokens = 32_768,
+                    isLoadedContextWindow = true,
                 ),
                 onApply = {},
                 onReset = {},

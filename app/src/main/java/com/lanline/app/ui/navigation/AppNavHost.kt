@@ -7,6 +7,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.lanline.app.AppContainer
+import com.lanline.app.AssistLaunchRequest
 import com.lanline.app.OpenSessionRequest
 import com.lanline.app.domain.util.IncomingSharePayload
 import com.lanline.app.ui.chat.ChatScreen
@@ -26,11 +27,13 @@ fun AppNavHost(
     onConsumeIncomingShare: (String) -> Unit = {},
     openSessionRequest: OpenSessionRequest? = null,
     onConsumeOpenSessionRequest: (String) -> Unit = {},
+    assistLaunchRequest: AssistLaunchRequest? = null,
+    onConsumeAssistLaunchRequest: (String) -> Unit = {},
 ) {
     val navController = rememberNavController()
 
-    LaunchedEffect(incomingShare?.id, openSessionRequest?.eventId) {
-        if ((incomingShare != null || openSessionRequest != null) &&
+    LaunchedEffect(incomingShare?.id, openSessionRequest?.eventId, assistLaunchRequest?.eventId) {
+        if ((incomingShare != null || openSessionRequest != null || assistLaunchRequest != null) &&
             navController.currentDestination?.route != Routes.CHAT
         ) {
             navController.popBackStack(Routes.CHAT, inclusive = false)
@@ -47,6 +50,7 @@ fun AppNavHost(
                     chatRepository = container.chatRepository,
                     nodeRepository = container.nodeRepository,
                     nodeHealthMonitor = container.nodeHealthMonitor,
+                    nodeWakeManager = container.nodeWakeManager,
                     promptShortcutRepository = container.promptShortcutRepository,
                     themeRepository = container.themeRepository,
                     themePackEntitlementManager = container.themePackEntitlementManager,
@@ -61,6 +65,8 @@ fun AppNavHost(
                 onConsumeIncomingShare = onConsumeIncomingShare,
                 openSessionRequest = openSessionRequest,
                 onConsumeOpenSessionRequest = onConsumeOpenSessionRequest,
+                assistLaunchRequest = assistLaunchRequest,
+                onConsumeAssistLaunchRequest = onConsumeAssistLaunchRequest,
                 onNavigateToNodes = {
                     navController.navigate(Routes.NODES) {
                         launchSingleTop = true
@@ -74,6 +80,7 @@ fun AppNavHost(
                 factory = NodesViewModel.factory(
                     nodeRepository = container.nodeRepository,
                     nodeHealthMonitor = container.nodeHealthMonitor,
+                    nodeWakeManager = container.nodeWakeManager,
                     userPrefsStore = container.userPrefsStore,
                     tailscaleManager = container.tailscaleManager,
                     localBackupManager = container.localBackupManager,

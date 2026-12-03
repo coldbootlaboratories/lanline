@@ -2,7 +2,6 @@ package com.lanline.app.data.billing
 
 import android.app.Activity
 import android.content.Context
-import com.lanline.app.BuildConfig
 import com.lanline.app.data.local.UserPrefsStore
 import com.lanline.app.domain.billing.ThemePackDistribution
 import com.lanline.app.domain.billing.ThemePackEntitlementManager
@@ -12,29 +11,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Open-source (`oss`) flavor provider with zero Google Play SDK dependencies.
- *
- * Want to compile Custom Themes from source? Run:
- * `./gradlew assembleOssRelease -PunlockThemes=true`
+ * Open-source (`oss`) GitHub flavor provider with zero Google Play SDK dependencies.
+ * All themes — including Castle Keep, Theme Studio, and AI Theme Generator — are unlocked
+ * out of the box.
  */
 object ThemePackEntitlementProvider {
     fun create(
         context: Context,
         userPrefsStore: UserPrefsStore,
-    ): ThemePackEntitlementManager = OssThemePackEntitlementManager(
-        diyUnlocked = BuildConfig.DIY_THEMES_UNLOCKED,
-    )
+    ): ThemePackEntitlementManager = OssThemePackEntitlementManager()
 }
 
-class OssThemePackEntitlementManager(
-    diyUnlocked: Boolean,
-) : ThemePackEntitlementManager {
+class OssThemePackEntitlementManager : ThemePackEntitlementManager {
 
     private val _state = MutableStateFlow(
         ThemePackEntitlementState(
             distribution = ThemePackDistribution.OSS,
-            isUnlocked = diyUnlocked,
-            isDiyUnlocked = diyUnlocked,
+            isUnlocked = true,
             storeReady = false,
         ),
     )

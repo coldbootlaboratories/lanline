@@ -78,6 +78,18 @@ class ThinkTagSplitterTest {
     }
 
     @Test
+    fun `does not swallow literal think tags that appear mid-reply after visible content`() {
+        val splitter = ThinkTagSplitter()
+        val reply = "Some reasoning models wrap thoughts in <think>tags like this</think> when answering."
+        val res = splitter.feed(reply)
+        val tail = splitter.flush()
+
+        assertEquals(reply, res.content + tail.content)
+        assertEquals("", res.reasoning + tail.reasoning)
+        assertFalse(splitter.isInsideThinkBlock)
+    }
+
+    @Test
     fun `flushes partial reasoning cleanly if stream stops before closing think tag`() {
         val splitter = ThinkTagSplitter()
         val r1 = splitter.feed("<think>Working through options</th")

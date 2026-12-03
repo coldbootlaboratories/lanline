@@ -36,6 +36,12 @@ data class ProxyConnectionInfo(
 )
 
 interface TailscaleProxyProvider {
+    /**
+     * Non-blocking snapshot of whether embedded Tailscale is currently connected.
+     */
+    val isConnectedNow: Boolean
+        get() = false
+
     suspend fun ensureConnected(timeoutMs: Long = 25_000L): Result<ProxyConnectionInfo>
 
     /**
@@ -95,6 +101,9 @@ class TailscaleManager(
 
     private val _state = MutableStateFlow<TailscaleState>(TailscaleState.Disconnected)
     val state: StateFlow<TailscaleState> = _state.asStateFlow()
+
+    override val isConnectedNow: Boolean
+        get() = _state.value is TailscaleState.Connected
 
     @Volatile
     private var networkCallbackRegistered = false
@@ -170,6 +179,7 @@ class TailscaleManager(
         scope.launch {
             val cleanHost = hostname.trim().ifEmpty { DEFAULT_HOSTNAME }
             userPrefsStore.setTailscaleHostname(cleanHost)
+            userPrefsStore.setTailscaleEnabled(true)
             startInternal(hostname = cleanHost, authKey = authKey.trim())
         }
     }
@@ -234,19 +244,21 @@ class TailscaleManager(
         if (current is TailscaleState.NeedsLogin) {
             return Result.failure(
                 OpenAiApiClient.ApiException(
-                    "Tailscale sign-in isn't finished yet. Open Server Nodes and tap Complete Sign-In.",
+                    "Tailscale sign-in isn't finished yet. Open Server Nodes and tap Open Tailscale Sign-In.",
                 ),
             )
         }
 
         val prefs = userPrefsStore.preferences.first()
         if (current is TailscaleState.Disconnected || current is TailscaleState.Error) {
-            if (!prefs.tailscaleSignedIn || !hasPersistedSession()) {
-                return Result.failure(
-                    OpenAiApiClient.ApiException(
-                        "Tailscale isn't connected yet. Open Server Nodes to sign in to Tailscale.",
-                    ),
-                )
+            val blockError = resolveDisconnectedEnsureError(
+                isDisconnected = current is TailscaleState.Disconnected,
+                isSignedIn = prefs.tailscaleSignedIn,
+                hasPersistedSession = hasPersistedSession(),
+                isEnabled = prefs.tailscaleEnabled,
+            )
+            if (blockError != null) {
+                return Result.failure(blockError)
             }
             startInternal(hostname = prefs.tailscaleHostname, authKey = "")
         }
@@ -269,7 +281,7 @@ class TailscaleManager(
 
             is TailscaleState.NeedsLogin -> Result.failure(
                 OpenAiApiClient.ApiException(
-                    "Tailscale needs sign-in. Open Server Nodes and tap Complete Sign-In.",
+                    "Tailscale needs sign-in. Open Server Nodes and tap Open Tailscale Sign-In.",
                 ),
             )
 
@@ -555,5 +567,26 @@ class TailscaleManager(
     companion object {
         private const val DEFAULT_HOSTNAME = "lanline-android"
         private const val NUDGE_COOLDOWN_MS = 20_000L
+
+        internal fun resolveDisconnectedEnsureError(
+            isDisconnected: Boolean,
+            isSignedIn: Boolean,
+            hasPersistedSession: Boolean,
+            isEnabled: Boolean,
+        ): OpenAiApiClient.ApiException? = when {
+            !isSignedIn || !hasPersistedSession -> OpenAiApiClient.ApiException(
+                message = "Tailscale isn't connected yet. Open Server Nodes to sign in to Tailscale.",
+                isConnectivityError = true,
+                shortReason = "Tailscale sign-in needed",
+            )
+
+            isDisconnected && !isEnabled -> OpenAiApiClient.ApiException(
+                message = "Tailscale is disconnected. Open Server Nodes and tap Reconnect Tailscale.",
+                isConnectivityError = true,
+                shortReason = "Tailscale off",
+            )
+
+            else -> null
+        }
     }
 }

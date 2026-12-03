@@ -15,12 +15,17 @@ data class ServerNode(
     val defaultSystemPrompt: String? = null,
     val defaultTemperature: Double? = null,
     val defaultMaxTokens: Int? = null,
+    val wakeMacAddress: String? = null,
+    val wakeWebhookUrl: String? = null,
     val cachedModels: List<String> = emptyList(),
     val hasApiKey: Boolean = false,
     val lastCheckedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
+    /** True when the server has either a Wake-on-LAN MAC address or a Remote Wake Webhook URL. */
+    val canWake: Boolean
+        get() = !wakeMacAddress.isNullOrBlank() || !wakeWebhookUrl.isNullOrBlank()
     /** True when the server is paired to both a Tailscale address and a local Home Wi-Fi address. */
     val isDualPaired: Boolean
         get() = !localWifiUrl.isNullOrBlank()

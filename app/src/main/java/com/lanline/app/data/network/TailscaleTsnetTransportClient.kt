@@ -3,6 +3,7 @@ package com.lanline.app.data.network
 import com.lanline.app.domain.model.ActiveRoute
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.util.UrlNormalizer
+import com.lanline.app.domain.util.WakeOnLanPacket
 import okhttp3.OkHttpClient
 import java.net.URI
 import java.util.concurrent.TimeUnit
@@ -53,6 +54,51 @@ class TailscaleTsnetTransportClient(
             )
         }
         return buildProxyEndpoint(node, proxy)
+    }
+
+    override suspend fun resolveRawHttpUrl(rawUrl: String): ResolvedEndpoint {
+        val validationError = WakeOnLanPacket.validateWebhookUrl(rawUrl)
+        if (validationError != null) {
+            throw OpenAiApiClient.ApiException(validationError, isConnectivityError = false)
+        }
+        val normalized = WakeOnLanPacket.normalizeWebhookUrl(rawUrl)
+            ?: throw OpenAiApiClient.ApiException("Missing webhook URL.", isConnectivityError = false)
+        val proxy = proxyProvider.ensureConnected().getOrElse { err ->
+            if (err is OpenAiApiClient.ApiException) throw err
+            throw OpenAiApiClient.ApiException(
+                message = err.message ?: "Could not connect to embedded Tailscale.",
+                cause = err,
+                isConnectivityError = true,
+                shortReason = "Tailscale offline",
+            )
+        }
+        return buildRawProxyEndpoint(normalized, proxy)
+    }
+
+    private fun buildRawProxyEndpoint(
+        normalizedUrl: String,
+        proxy: ProxyConnectionInfo,
+    ): ResolvedEndpoint {
+        val uri = runCatching { URI(normalizedUrl) }.getOrNull()
+            ?: throw OpenAiApiClient.ApiException("Invalid webhook URL: $normalizedUrl", isConnectivityError = false)
+        val scheme = uri.scheme?.lowercase()
+            ?.takeIf { it == "http" || it == "https" }
+            ?: throw OpenAiApiClient.ApiException("Unsupported URL scheme in $normalizedUrl", isConnectivityError = false)
+        val authority = uri.rawAuthority?.takeIf { it.isNotBlank() }
+            ?: throw OpenAiApiClient.ApiException("Missing server host in $normalizedUrl", isConnectivityError = false)
+        val path = uri.rawPath.orEmpty().ifEmpty { "/" }
+        val querySuffix = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        val targetOrigin = "$scheme://$authority"
+
+        val headers = mapOf(
+            PROXY_TOKEN_HEADER to proxy.token,
+            TARGET_ORIGIN_HEADER to targetOrigin,
+        )
+        return ResolvedEndpoint(
+            baseUrl = "http://127.0.0.1:${proxy.port}/proxy$path$querySuffix",
+            extraHeaders = headers,
+            activeRoute = ActiveRoute.TAILSCALE,
+        )
     }
 
     override suspend fun resolveHealthCheckEndpoint(node: ServerNode): ResolvedEndpoint {

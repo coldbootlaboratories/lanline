@@ -8,6 +8,7 @@ import com.lanline.app.data.network.NetworkChangeDeduplicator
 import com.lanline.app.data.network.NetworkConnectivityFingerprint
 import com.lanline.app.data.network.OpenAiApiClient
 import com.lanline.app.data.network.ProxyConnectionInfo
+import com.lanline.app.data.network.TailscaleManager
 import com.lanline.app.data.network.TailscaleProxyProvider
 import com.lanline.app.data.network.TailscaleTsnetTransportClient
 import com.lanline.app.data.repository.NodeRepository
@@ -421,5 +422,156 @@ class TailscaleRoutingTest {
         // Losing network clears fingerprint so reconnecting to same Wi-Fi fires again
         dedup.onNetworkLost()
         assertTrue(dedup.onSnapshot(homeWifi))
+    }
+
+    @Test
+    fun `safe auto mode prefers encrypted Tailscale when connected unless Direct Wi-Fi opt-in is enabled`() = runTest {
+        val fakeProvider = object : TailscaleProxyProvider {
+            override val isConnectedNow: Boolean = true
+            override suspend fun ensureConnected(timeoutMs: Long): Result<ProxyConnectionInfo> =
+                Result.success(ProxyConnectionInfo(port = 57777, token = "safe-tok"))
+        }
+        var probeCount = 0
+        val cafeWifiChecker = object : LanReachabilityChecker {
+            override suspend fun isLocalEndpointReachable(url: String): Boolean {
+                probeCount++
+                return true // Simulates another machine answering on hotel/café 192.168.1.50
+            }
+
+            override fun isWifiCurrentlyActive(): Boolean = true
+            override fun invalidate(url: String?) = Unit
+        }
+
+        var tailscaleConnected = true
+        var preferDirectWifi = false
+
+        val hybrid = HybridTransportClient(
+            directLanTransport = DirectLanTransportClient(),
+            tailscaleTransport = TailscaleTsnetTransportClient(fakeProvider),
+            lanReachabilityChecker = cafeWifiChecker,
+            isTailscaleConnected = { tailscaleConnected },
+            preferDirectWifiOverTailscale = { preferDirectWifi },
+        )
+
+        val dualNode = ServerNode(
+            id = "safe-dual",
+            name = "5090 Desktop",
+            baseUrl = "http://100.64.1.20:1234/v1",
+            localWifiUrl = "http://192.168.1.50:1234/v1",
+            routingMode = RoutingMode.AUTO,
+        )
+
+        // Default Safe Auto: Tailscale connected -> routes via encrypted Tailscale without probing café Wi-Fi
+        val endpoint = hybrid.resolveEndpoint(dualNode)
+        assertEquals(ActiveRoute.TAILSCALE, endpoint.activeRoute)
+        assertEquals(0, probeCount)
+
+        // Also blocks unsafe fallback to unverified Wi-Fi during Tailscale health-check failure
+        assertNull(hybrid.resolveHealthCheckFallbackEndpoint(dualNode, endpoint))
+
+        // Opt-in Prefer Home Wi-Fi -> routes directly over Wi-Fi even while Tailscale is connected
+        preferDirectWifi = true
+        val optInWifi = hybrid.resolveEndpoint(dualNode)
+        assertEquals(ActiveRoute.DIRECT_WIFI, optInWifi.activeRoute)
+        assertEquals("http://192.168.1.50:1234/v1", optInWifi.baseUrl)
+        assertTrue(probeCount > 0)
+
+        // With opt-in OFF again, disconnecting Tailscale automatically falls back to Home Wi-Fi
+        preferDirectWifi = false
+        tailscaleConnected = false
+        val tsOffWifi = hybrid.resolveEndpoint(dualNode)
+        assertEquals(ActiveRoute.DIRECT_WIFI, tsOffWifi.activeRoute)
+    }
+
+    @Test
+    fun `intentional Tailscale Disconnect blocks silent auto-reconnect until user taps Reconnect`() {
+        val notSignedIn = TailscaleManager.resolveDisconnectedEnsureError(
+            isDisconnected = true,
+            isSignedIn = false,
+            hasPersistedSession = false,
+            isEnabled = false,
+        )
+        assertNotNull(notSignedIn)
+        assertTrue(notSignedIn!!.message.contains("sign in", ignoreCase = true))
+
+        val intentionallyDisconnected = TailscaleManager.resolveDisconnectedEnsureError(
+            isDisconnected = true,
+            isSignedIn = true,
+            hasPersistedSession = true,
+            isEnabled = false,
+        )
+        assertNotNull(intentionallyDisconnected)
+        assertTrue(intentionallyDisconnected!!.message.contains("Reconnect Tailscale"))
+
+        // If user left Tailscale enabled (e.g., recovering from transient error), auto-start is allowed.
+        val enabledAndSignedIn = TailscaleManager.resolveDisconnectedEnsureError(
+            isDisconnected = true,
+            isSignedIn = true,
+            hasPersistedSession = true,
+            isEnabled = true,
+        )
+        assertNull(enabledAndSignedIn)
+    }
+
+    @Test
+    fun `short MagicDNS or custom domain entered only in Tailscale box resolves to TAILSCALE mode`() {
+        assertEquals(
+            RoutingMode.TAILSCALE,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "desktop:1234",
+                rawLocalWifiUrl = "",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        assertEquals(
+            RoutingMode.TAILSCALE,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "https://llm.myhome.example/v1",
+                rawLocalWifiUrl = "",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        // Standard Tailscale IPs and dual-paired servers stay AUTO
+        assertEquals(
+            RoutingMode.AUTO,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "100.64.1.20:1234",
+                rawLocalWifiUrl = "",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        assertEquals(
+            RoutingMode.AUTO,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "desktop:1234",
+                rawLocalWifiUrl = "192.168.1.50:1234",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        // LAN-only server stays AUTO (Direct LAN), even if accidentally entered in the top box
+        assertEquals(
+            RoutingMode.AUTO,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "",
+                rawLocalWifiUrl = "192.168.1.50:1234",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        assertEquals(
+            RoutingMode.AUTO,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "192.168.0.63:1234",
+                rawLocalWifiUrl = "",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
+        assertEquals(
+            RoutingMode.AUTO,
+            NodeRepository.resolveEffectiveRoutingMode(
+                rawTailscaleUrl = "10.0.0.25:8080",
+                rawLocalWifiUrl = "",
+                requestedMode = RoutingMode.AUTO,
+            ),
+        )
     }
 }

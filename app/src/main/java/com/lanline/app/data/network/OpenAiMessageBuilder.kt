@@ -12,11 +12,20 @@ import com.lanline.app.domain.model.MessageStatus
  * - Uses OpenAI multimodal `"content"` arrays only for turns containing image attachments,
  *   capping inline base64 image payloads to the most recent [maxInlineImages] photos in a chat.
  * - Injects attached text/code/PDF contents cleanly into the user turn text.
+ * - Merges consecutive non-system turns from the same role (for example after an errored reply
+ *   or a thinking-only stopped reply) so strict chat templates (Gemma, Mistral, etc.) never fail
+ *   with "Conversation roles must alternate".
  * - Never leaks assistant reasoning or tool activity logs back into prompt history.
  */
 object OpenAiMessageBuilder {
 
     const val DEFAULT_MAX_INLINE_IMAGES = 4
+
+    private data class PendingTurn(
+        val role: String,
+        val textParts: MutableList<String>,
+        val inlineImages: MutableList<String>,
+    )
 
     fun buildMessages(
         history: List<ChatMessage>,
@@ -51,6 +60,8 @@ object OpenAiMessageBuilder {
                 }
             }
         }
+
+        val mergedTurns = mutableListOf<PendingTurn>()
 
         for (msg in validHistory) {
             val textParts = mutableListOf<String>()
@@ -96,16 +107,33 @@ object OpenAiMessageBuilder {
                 }
             }
 
-            val combinedText = textParts.joinToString("\n\n")
-            if (inlineImages.isNotEmpty()) {
+            if (textParts.isEmpty() && inlineImages.isEmpty()) continue
+
+            val role = msg.role.toApiRole()
+            val previous = mergedTurns.lastOrNull()
+            if (previous != null && previous.role == role && role != "system") {
+                previous.textParts += textParts
+                previous.inlineImages += inlineImages
+            } else {
+                mergedTurns += PendingTurn(
+                    role = role,
+                    textParts = textParts,
+                    inlineImages = inlineImages,
+                )
+            }
+        }
+
+        for (turn in mergedTurns) {
+            val combinedText = turn.textParts.joinToString("\n\n")
+            if (turn.inlineImages.isNotEmpty()) {
                 result += ApiChatMessage.multimodal(
-                    role = msg.role.toApiRole(),
+                    role = turn.role,
                     text = combinedText,
-                    imageDataUrls = inlineImages,
+                    imageDataUrls = turn.inlineImages,
                 )
             } else if (combinedText.isNotBlank()) {
                 result += ApiChatMessage.text(
-                    role = msg.role.toApiRole(),
+                    role = turn.role,
                     text = combinedText,
                 )
             }

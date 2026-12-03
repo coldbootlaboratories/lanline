@@ -127,6 +127,10 @@ class BackupArchiveSerializationTest {
                 sessionId = "s2",
                 role = "USER",
                 content = "Hello new",
+                finishReason = "length",
+                promptTokens = 820,
+                completionTokens = 512,
+                generationDurationMs = 9_400L,
                 attachments = listOf(
                     BackupAttachmentRef(
                         id = "att2",

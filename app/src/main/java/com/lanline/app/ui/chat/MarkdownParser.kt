@@ -2,15 +2,21 @@ package com.lanline.app.ui.chat
 
 /**
  * Pure-Kotlin, streaming-safe Markdown parser designed for real-time LLM chat output.
- * Handles headings, paragraphs, bullet/numbered lists, blockquotes, horizontal rules,
- * inline formatting (bold, italic, bold-italic, strikethrough, inline code, links),
- * and fenced code blocks — including unclosed code blocks still actively streaming in.
+ * Handles headings, paragraphs, nested bullet/numbered lists, GFM tables, blockquotes,
+ * horizontal rules, inline formatting (bold, italic, bold-italic, strikethrough, inline code,
+ * links), and fenced code blocks — including unclosed code blocks still actively streaming in.
  */
 sealed interface MarkdownBlock {
     data class Heading(val level: Int, val text: String) : MarkdownBlock
     data class Paragraph(val text: String) : MarkdownBlock
-    data class BulletList(val items: List<String>) : MarkdownBlock
+    data class BulletList(val items: List<BulletItem>) : MarkdownBlock
     data class NumberedList(val items: List<NumberedItem>) : MarkdownBlock
+    data class Table(
+        val headers: List<String>,
+        val alignments: List<TableAlignment>,
+        val rows: List<List<String>>,
+    ) : MarkdownBlock
+
     data class Blockquote(val text: String) : MarkdownBlock
     data class CodeBlock(
         val language: String?,
@@ -21,9 +27,21 @@ sealed interface MarkdownBlock {
     data object HorizontalRule : MarkdownBlock
 }
 
+enum class TableAlignment {
+    LEFT,
+    CENTER,
+    RIGHT,
+}
+
+data class BulletItem(
+    val text: String,
+    val indentLevel: Int = 0,
+)
+
 data class NumberedItem(
     val number: String,
     val text: String,
+    val indentLevel: Int = 0,
 )
 
 sealed interface InlineSpan {
@@ -41,9 +59,10 @@ object MarkdownParser {
     private val fenceOpenRegex = Regex("^ {0,3}(`{3,}|~{3,})\\s*([^`~\\s]*)?.*$")
     private val headingRegex = Regex("^ {0,3}(#{1,6})\\s+(.+)$")
     private val hrRegex = Regex("^ {0,3}([-*_])(\\s*\\1){2,}\\s*$")
-    private val bulletRegex = Regex("^ {0,3}[-*•]\\s+(.+)$")
-    private val numberedRegex = Regex("^ {0,3}(\\d+)[.)]\\s+(.+)$")
+    private val bulletRegex = Regex("^([ \\t]*)[-*•]\\s+(.+)$")
+    private val numberedRegex = Regex("^([ \\t]*)(\\d+)[.)]\\s+(.+)$")
     private val blockquoteRegex = Regex("^ {0,3}>\\s?(.*)$")
+    private val tableDelimiterCellRegex = Regex("^:?-{1,}:?$")
 
     fun parseBlocks(markdown: String): List<MarkdownBlock> {
         if (markdown.isEmpty()) return emptyList()
@@ -109,7 +128,34 @@ object MarkdownParser {
                 continue
             }
 
-            // 4. Blockquote
+            // 4. GFM Pipe Table (header row + delimiter row + optional body rows)
+            val tableStart = tryParseTableHeader(lines, i)
+            if (tableStart != null) {
+                val (headers, alignments) = tableStart
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size) {
+                    val rowLine = lines[i]
+                    if (rowLine.isBlank() || !rowLine.contains('|')) break
+                    if (fenceOpenRegex.matches(rowLine) || headingRegex.matches(rowLine) || hrRegex.matches(rowLine)) {
+                        break
+                    }
+                    val parsedCells = splitTableRow(rowLine)
+                    if (parsedCells.isEmpty()) break
+                    rows.add(normalizeTableRow(parsedCells, headers.size))
+                    i++
+                }
+                blocks.add(
+                    MarkdownBlock.Table(
+                        headers = headers,
+                        alignments = alignments,
+                        rows = rows,
+                    ),
+                )
+                continue
+            }
+
+            // 5. Blockquote
             if (blockquoteRegex.matches(line)) {
                 val quoteLines = mutableListOf<String>()
                 while (i < lines.size) {
@@ -121,27 +167,34 @@ object MarkdownParser {
                 continue
             }
 
-            // 5. Bullet list
+            // 6. Bullet list (supports nested indentation levels)
             if (bulletRegex.matches(line)) {
-                val items = mutableListOf<String>()
+                val items = mutableListOf<BulletItem>()
                 while (i < lines.size) {
+                    if (hrRegex.matches(lines[i])) break
                     val bMatch = bulletRegex.matchEntire(lines[i]) ?: break
-                    items.add(bMatch.groupValues[1].trim())
+                    items.add(
+                        BulletItem(
+                            text = bMatch.groupValues[2].trim(),
+                            indentLevel = computeIndentLevel(bMatch.groupValues[1]),
+                        ),
+                    )
                     i++
                 }
                 blocks.add(MarkdownBlock.BulletList(items))
                 continue
             }
 
-            // 6. Numbered list
+            // 7. Numbered list (supports nested indentation levels)
             if (numberedRegex.matches(line)) {
                 val items = mutableListOf<NumberedItem>()
                 while (i < lines.size) {
                     val nMatch = numberedRegex.matchEntire(lines[i]) ?: break
                     items.add(
                         NumberedItem(
-                            number = nMatch.groupValues[1],
-                            text = nMatch.groupValues[2].trim(),
+                            number = nMatch.groupValues[2],
+                            text = nMatch.groupValues[3].trim(),
+                            indentLevel = computeIndentLevel(nMatch.groupValues[1]),
                         ),
                     )
                     i++
@@ -150,12 +203,14 @@ object MarkdownParser {
                 continue
             }
 
-            // 7. Paragraph (stops before blank lines or any new block construct)
+            // 8. Paragraph (stops before blank lines or any new block construct)
             val paragraphLines = mutableListOf<String>()
             while (i < lines.size) {
                 val current = lines[i]
                 if (current.isBlank()) break
-                if (paragraphLines.isNotEmpty() && isBlockStart(current)) break
+                if (paragraphLines.isNotEmpty() && (isBlockStart(current) || tryParseTableHeader(lines, i) != null)) {
+                    break
+                }
                 paragraphLines.add(current)
                 i++
             }
@@ -290,6 +345,97 @@ object MarkdownParser {
 
         flushPlain()
         return spans
+    }
+
+    fun sanitizeClickableUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        return if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
+            trimmed
+        } else {
+            null
+        }
+    }
+
+    private fun computeIndentLevel(leadingWhitespace: String): Int {
+        if (leadingWhitespace.isEmpty()) return 0
+        var spaces = 0
+        for (ch in leadingWhitespace) {
+            spaces += if (ch == '\t') 2 else 1
+        }
+        return (spaces / 2).coerceAtMost(4)
+    }
+
+    private fun tryParseTableHeader(
+        lines: List<String>,
+        headerIndex: Int,
+    ): Pair<List<String>, List<TableAlignment>>? {
+        if (headerIndex + 1 >= lines.size) return null
+        val headerLine = lines[headerIndex]
+        val delimiterLine = lines[headerIndex + 1]
+        if (!headerLine.contains('|') || !delimiterLine.contains('|')) return null
+
+        val headers = splitTableRow(headerLine)
+        val delimiters = splitTableRow(delimiterLine)
+        if (headers.isEmpty() || delimiters.isEmpty()) return null
+        if (headers.size != delimiters.size) return null
+        if (!delimiters.all { tableDelimiterCellRegex.matches(it) }) return null
+
+        val alignments = delimiters.map { cell ->
+            val left = cell.startsWith(':')
+            val right = cell.endsWith(':')
+            when {
+                left && right -> TableAlignment.CENTER
+                right -> TableAlignment.RIGHT
+                else -> TableAlignment.LEFT
+            }
+        }
+        return headers to alignments
+    }
+
+    private fun splitTableRow(rawLine: String): List<String> {
+        var line = rawLine.trim()
+        if (line.startsWith('|')) line = line.substring(1)
+        if (line.endsWith('|') && !line.endsWith("\\|")) {
+            line = line.dropLast(1)
+        }
+        if (line.isEmpty()) return emptyList()
+
+        val cells = mutableListOf<String>()
+        val current = StringBuilder()
+        var inInlineCode = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            if (ch == '\\' && i + 1 < line.length && line[i + 1] == '|') {
+                current.append('|')
+                i += 2
+                continue
+            }
+            if (ch == '`') {
+                inInlineCode = !inInlineCode
+                current.append(ch)
+                i++
+                continue
+            }
+            if (ch == '|' && !inInlineCode) {
+                cells.add(current.toString().trim())
+                current.clear()
+                i++
+                continue
+            }
+            current.append(ch)
+            i++
+        }
+        cells.add(current.toString().trim())
+        return cells
+    }
+
+    private fun normalizeTableRow(cells: List<String>, columnCount: Int): List<String> = when {
+        cells.size == columnCount -> cells
+        cells.size > columnCount -> cells.take(columnCount)
+        else -> cells + List(columnCount - cells.size) { "" }
     }
 
     private fun isClosingFence(line: String, fenceChar: Char, minLen: Int): Boolean {

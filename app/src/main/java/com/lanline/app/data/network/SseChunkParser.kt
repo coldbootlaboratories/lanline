@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 
 /**
  * Resilient SSE payload parser supporting both standard OpenAI / LM Studio streaming deltas
@@ -74,6 +76,7 @@ object SseChunkParser {
                     events.add(StreamEvent.Token(content))
                 }
 
+                extractMetadata(jsonObject, firstChoice)?.let { events.add(it) }
                 return events
             }
 
@@ -96,10 +99,17 @@ object SseChunkParser {
                 if (!fallbackContent.isNullOrEmpty()) {
                     events.add(StreamEvent.Token(fallbackContent))
                 }
+
+                extractMetadata(jsonObject, firstChoice)?.let { events.add(it) }
                 return events
             }
+
+            extractMetadata(jsonObject, firstChoice)?.let { return listOf(it) }
             return emptyList()
         }
+
+        // OpenAI-compatible servers often emit a final usage/timings frame with `choices: []`.
+        extractMetadata(jsonObject, firstChoice = null)?.let { return listOf(it) }
 
         // Handle Hermes / custom JSON status frames sent on the default SSE event channel.
         val bodyType = jsonObject.stringOrNull("type")?.lowercase()
@@ -262,8 +272,56 @@ object SseChunkParser {
         }
     }
 
+    private fun extractMetadata(
+        root: JsonObject,
+        firstChoice: JsonObject?,
+    ): StreamEvent.Metadata? {
+        val finishReason = firstChoice?.stringOrNull("finish_reason")
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() && it != "null" }
+
+        val usage = root["usage"] as? JsonObject
+        val timings = root["timings"] as? JsonObject
+        val stats = root["stats"] as? JsonObject
+
+        val promptTokens = usage?.intOrNull("prompt_tokens")
+            ?: timings?.intOrNull("prompt_n")
+        val completionTokens = usage?.intOrNull("completion_tokens")
+            ?: timings?.intOrNull("predicted_n")
+        val totalTokens = usage?.intOrNull("total_tokens")
+            ?: if (promptTokens != null && completionTokens != null) promptTokens + completionTokens else null
+        val tokensPerSecond = (
+            timings?.doubleOrNull("predicted_per_second")
+                ?: stats?.doubleOrNull("tokens_per_second")
+            )?.takeIf { it.isFinite() && it > 0.0 }
+
+        if (finishReason == null &&
+            promptTokens == null &&
+            completionTokens == null &&
+            totalTokens == null &&
+            tokensPerSecond == null
+        ) {
+            return null
+        }
+
+        return StreamEvent.Metadata(
+            finishReason = finishReason,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            totalTokens = totalTokens,
+            tokensPerSecond = tokensPerSecond,
+        )
+    }
+
     private fun JsonObject.stringOrNull(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+    private fun JsonObject.intOrNull(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.intOrNull
+
+    private fun JsonObject.doubleOrNull(key: String): Double? =
+        (this[key] as? JsonPrimitive)?.doubleOrNull
 
     private const val MAX_TOOL_NAME_LENGTH = 60
     private const val MAX_SUMMARY_DETAIL_LENGTH = 120

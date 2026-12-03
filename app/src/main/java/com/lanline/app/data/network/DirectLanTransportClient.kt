@@ -3,6 +3,7 @@ package com.lanline.app.data.network
 import com.lanline.app.domain.model.ActiveRoute
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.util.UrlNormalizer
+import com.lanline.app.domain.util.WakeOnLanPacket
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -43,6 +44,19 @@ class DirectLanTransportClient : TransportClient {
 
     override suspend fun resolveEndpoint(node: ServerNode): ResolvedEndpoint {
         val normalized = UrlNormalizer.normalizeBaseUrl(node.baseUrl).trimEnd('/')
+        return ResolvedEndpoint(
+            baseUrl = normalized,
+            activeRoute = ActiveRoute.DIRECT_WIFI,
+        )
+    }
+
+    override suspend fun resolveRawHttpUrl(rawUrl: String): ResolvedEndpoint {
+        val error = WakeOnLanPacket.validateWebhookUrl(rawUrl)
+        if (error != null) {
+            throw OpenAiApiClient.ApiException(error, isConnectivityError = false)
+        }
+        val normalized = WakeOnLanPacket.normalizeWebhookUrl(rawUrl)
+            ?: throw OpenAiApiClient.ApiException("Missing webhook URL.", isConnectivityError = false)
         return ResolvedEndpoint(
             baseUrl = normalized,
             activeRoute = ActiveRoute.DIRECT_WIFI,

@@ -4,11 +4,13 @@ import com.lanline.app.domain.model.ActiveRoute
 import com.lanline.app.domain.model.RoutingMode
 import com.lanline.app.domain.model.ServerNode
 import com.lanline.app.domain.util.TailscaleAddressDetector
+import com.lanline.app.domain.util.WakeOnLanPacket
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import okhttp3.OkHttpClient
+import java.net.URI
 
 /**
  * Combines [DirectLanTransportClient] and [TailscaleTsnetTransportClient] behind the single
@@ -29,6 +31,8 @@ class HybridTransportClient(
     private val directLanTransport: TransportClient,
     private val tailscaleTransport: TransportClient,
     private val lanReachabilityChecker: LanReachabilityChecker = AlwaysUnreachableLanChecker,
+    private val isTailscaleConnected: () -> Boolean = { false },
+    private val preferDirectWifiOverTailscale: suspend () -> Boolean = { false },
 ) : TransportClient {
 
     override val transportName: String = "Hybrid (LAN + Embedded Tailscale)"
@@ -39,13 +43,17 @@ class HybridTransportClient(
 
     /**
      * Static check for single-address nodes (and forced modes). For dual-paired nodes in
-     * [RoutingMode.AUTO], runtime reachability decides between Home Wi-Fi and Tailscale.
+     * [RoutingMode.AUTO], runtime security policy + reachability decides between Tailscale
+     * and Home Wi-Fi.
      */
     fun shouldUseTailscale(node: ServerNode): Boolean = when (node.routingMode) {
         RoutingMode.DIRECT_LAN -> false
         RoutingMode.TAILSCALE -> true
         RoutingMode.AUTO -> TailscaleAddressDetector.isTailscaleAddress(node.baseUrl)
     }
+
+    private suspend fun shouldPreferTailscaleForDualAuto(): Boolean =
+        isTailscaleConnected() && !preferDirectWifiOverTailscale()
 
     override suspend fun resolveEndpoint(node: ServerNode): ResolvedEndpoint {
         val localWifi = node.localWifiUrl?.trim()?.takeIf { it.isNotEmpty() }
@@ -61,7 +69,9 @@ class HybridTransportClient(
                 }
 
                 RoutingMode.AUTO -> {
-                    if (lanReachabilityChecker.isLocalEndpointReachable(localWifi)) {
+                    if (shouldPreferTailscaleForDualAuto()) {
+                        tailscaleTransport.resolveEndpoint(node)
+                    } else if (lanReachabilityChecker.isLocalEndpointReachable(localWifi)) {
                         directLanTransport.resolveEndpoint(node.copy(baseUrl = localWifi))
                     } else {
                         tailscaleTransport.resolveEndpoint(node)
@@ -78,6 +88,25 @@ class HybridTransportClient(
 
         recordActiveRoute(node.id, resolved.activeRoute)
         return resolved
+    }
+
+    override suspend fun resolveRawHttpUrl(rawUrl: String): ResolvedEndpoint {
+        val normalized = WakeOnLanPacket.normalizeWebhookUrl(rawUrl) ?: rawUrl.trim()
+        val useTailscale = shouldRouteRawUrlThroughTailscale(normalized)
+        return if (useTailscale) {
+            tailscaleTransport.resolveRawHttpUrl(normalized)
+        } else {
+            directLanTransport.resolveRawHttpUrl(normalized)
+        }
+    }
+
+    private fun shouldRouteRawUrlThroughTailscale(normalizedUrl: String): Boolean {
+        if (TailscaleAddressDetector.isTailscaleAddress(normalizedUrl)) return true
+        val host = runCatching { URI(normalizedUrl).host?.trim().orEmpty() }.getOrDefault("")
+        val isShortSingleLabelHost = host.isNotEmpty() && !host.contains('.') && !host.contains(':')
+        return isShortSingleLabelHost &&
+            !lanReachabilityChecker.isWifiCurrentlyActive() &&
+            isTailscaleConnected()
     }
 
     override suspend fun resolveFallbackEndpoint(
@@ -110,13 +139,17 @@ class HybridTransportClient(
                 }
 
                 RoutingMode.AUTO -> {
-                    // Refresh cached LAN reachability on periodic pings so waking up or powering
-                    // off a home machine is reflected immediately on the next check.
-                    lanReachabilityChecker.invalidate(localWifi)
-                    if (lanReachabilityChecker.isLocalEndpointReachable(localWifi)) {
-                        directLanTransport.resolveHealthCheckEndpoint(node.copy(baseUrl = localWifi))
-                    } else {
+                    if (shouldPreferTailscaleForDualAuto()) {
                         tailscaleTransport.resolveHealthCheckEndpoint(node)
+                    } else {
+                        // Refresh cached LAN reachability on periodic pings so waking up or powering
+                        // off a home machine is reflected immediately on the next check.
+                        lanReachabilityChecker.invalidate(localWifi)
+                        if (lanReachabilityChecker.isLocalEndpointReachable(localWifi)) {
+                            directLanTransport.resolveHealthCheckEndpoint(node.copy(baseUrl = localWifi))
+                        } else {
+                            tailscaleTransport.resolveHealthCheckEndpoint(node)
+                        }
                     }
                 }
             }
@@ -152,6 +185,9 @@ class HybridTransportClient(
             }
 
             ActiveRoute.TAILSCALE -> {
+                // Never silently fall back from encrypted Tailscale to an unverified Wi-Fi LAN
+                // unless the user explicitly enabled Prefer Home Wi-Fi over Tailscale.
+                if (shouldPreferTailscaleForDualAuto()) return null
                 // If the initial quick LAN probe missed during Wi-Fi power-save while on Home
                 // Wi-Fi and Tailscale timed out, fall back once to the direct Home Wi-Fi address.
                 if (!lanReachabilityChecker.isWifiCurrentlyActive()) return null

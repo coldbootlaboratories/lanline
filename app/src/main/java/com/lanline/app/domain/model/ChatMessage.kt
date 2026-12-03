@@ -28,6 +28,10 @@ data class ChatMessage(
     val reasoningContent: String? = null,
     val activityLog: List<String> = emptyList(),
     val thinkingDurationMs: Long? = null,
+    val finishReason: String? = null,
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null,
+    val generationDurationMs: Long? = null,
     val attachments: List<ChatAttachment> = emptyList(),
     val status: MessageStatus = MessageStatus.COMPLETE,
     val errorMessage: String? = null,
@@ -36,4 +40,7 @@ data class ChatMessage(
 ) {
     val hasThinkingOrActivity: Boolean
         get() = !reasoningContent.isNullOrBlank() || activityLog.isNotEmpty()
+
+    val wasTruncatedByLength: Boolean
+        get() = finishReason.equals("length", ignoreCase = true)
 }

@@ -15,24 +15,29 @@ enum class ThemePackDistribution {
 data class ThemePackEntitlementState(
     val distribution: ThemePackDistribution = ThemePackDistribution.OSS,
     val isUnlocked: Boolean = false,
-    val isDiyUnlocked: Boolean = false,
     val isCheckingStore: Boolean = false,
     val isPurchasing: Boolean = false,
     val formattedPrice: String? = null,
     val storeReady: Boolean = false,
     val statusMessage: String? = null,
 ) {
-    val displayPrice: String
-        get() = formattedPrice?.takeIf { it.isNotBlank() } ?: "\$2.99"
+    val displayPrice: String?
+        get() = formattedPrice?.takeIf { it.isNotBlank() }
+
+    val priceBadgeLabel: String
+        get() = displayPrice?.let { "$it \u00B7 One-time" } ?: "One-time unlock"
+
+    val unlockButtonLabel: String
+        get() = displayPrice?.let { "Unlock \u2014 $it" } ?: "Unlock Theme Pack"
 }
 
 /**
- * Pluggable entitlement boundary for LANline's optional Custom Theme Pack.
+ * Pluggable entitlement boundary for LANline's Custom Themes.
  *
- * - The `oss` (GitHub) flavor supplies a zero-SDK implementation controlled solely by the
- *   honor-system Gradle flag `-PunlockThemes=true`.
- * - The `play` (Google Play) flavor wraps Google Play Billing for the one-time
- *   `lanline_theme_pack` non-consumable product.
+ * - The `oss` (GitHub) flavor supplies a zero-SDK implementation with all themes, Castle Keep,
+ *   Theme Studio, and AI Theme Generator unlocked out of the box.
+ * - The `play` (Google Play) flavor wraps Google Play Billing for the optional one-time
+ *   `lanline_theme_pack` supporter product.
  *
  * The hidden 7-tap LANline 98 Easter Egg is always free in every flavor.
  */

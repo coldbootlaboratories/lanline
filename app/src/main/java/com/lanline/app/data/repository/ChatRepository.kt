@@ -271,6 +271,10 @@ class ChatRepository(
         reasoningContent: String? = null,
         activityLog: List<String> = emptyList(),
         thinkingDurationMs: Long? = null,
+        finishReason: String? = null,
+        promptTokens: Int? = null,
+        completionTokens: Int? = null,
+        generationDurationMs: Long? = null,
         errorMessage: String? = null,
     ) {
         chatMessageDao.updateAssistantContent(
@@ -279,6 +283,10 @@ class ChatRepository(
             reasoningContent = reasoningContent?.takeIf { it.isNotBlank() },
             activityLog = encodeActivityLog(activityLog),
             thinkingDurationMs = thinkingDurationMs?.takeIf { it > 0L },
+            finishReason = finishReason?.trim()?.takeIf { it.isNotEmpty() },
+            promptTokens = promptTokens?.takeIf { it >= 0 },
+            completionTokens = completionTokens?.takeIf { it >= 0 },
+            generationDurationMs = generationDurationMs?.takeIf { it > 0L },
             status = status.name,
             errorMessage = errorMessage,
         )
@@ -401,6 +409,10 @@ class ChatRepository(
                     reasoningContent = msg.reasoningContent,
                     activityLog = msg.activityLog,
                     thinkingDurationMs = msg.thinkingDurationMs,
+                    finishReason = msg.finishReason,
+                    promptTokens = msg.promptTokens,
+                    completionTokens = msg.completionTokens,
+                    generationDurationMs = msg.generationDurationMs,
                     attachmentsJson = AttachmentStorageManager.encodeAttachments(clonedAttachments),
                     status = safeStatus,
                     errorMessage = msg.errorMessage,
@@ -442,6 +454,7 @@ class ChatRepository(
         model: String,
         history: List<ChatMessage>,
         generationSettings: ResolvedGenerationSettings = ResolvedGenerationSettings(),
+        readTimeoutSeconds: Int = com.lanline.app.data.local.UserPreferences.DEFAULT_STREAM_READ_TIMEOUT_SECONDS,
     ): Flow<StreamEvent> = flow {
         val apiMessages = OpenAiMessageBuilder.buildMessages(
             history = history,
@@ -458,6 +471,7 @@ class ChatRepository(
                 messages = apiMessages,
                 temperature = generationSettings.temperature,
                 maxTokens = generationSettings.maxTokens,
+                readTimeoutSeconds = readTimeoutSeconds,
             ),
         )
     }.flowOn(Dispatchers.IO)
@@ -496,6 +510,10 @@ class ChatRepository(
         reasoningContent = reasoningContent,
         activityLog = decodeActivityLog(activityLog),
         thinkingDurationMs = thinkingDurationMs,
+        finishReason = finishReason,
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        generationDurationMs = generationDurationMs,
         attachments = AttachmentStorageManager.decodeAttachments(attachmentsJson),
         status = runCatching { MessageStatus.valueOf(status) }.getOrDefault(MessageStatus.COMPLETE),
         errorMessage = errorMessage,

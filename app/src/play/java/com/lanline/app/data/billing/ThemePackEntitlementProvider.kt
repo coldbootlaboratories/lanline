@@ -63,7 +63,6 @@ class PlayThemePackEntitlementManager(
         ThemePackEntitlementState(
             distribution = ThemePackDistribution.PLAY,
             isUnlocked = false,
-            isDiyUnlocked = false,
         ),
     )
     override val state: StateFlow<ThemePackEntitlementState> = _state.asStateFlow()
